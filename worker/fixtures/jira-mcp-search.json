@@ -1,0 +1,11 @@
+{
+  "structuredContent": {
+    "result": "{\"issues\": [{\"key\": \"UX-1\", \"summary\": \"Example task\", \"status\": {\"name\": \"In Review\", \"category\": \"In Progress\"}, \"assignee\": {\"display_name\": \"Example User\"}, \"priority\": {\"name\": \"High\"}, \"browse_url\": \"https://jira.example/browse/UX-1\"}], \"total\": 1}"
+  },
+  "content": [
+    {
+      "type": "text",
+      "text": "{\"issues\": [{\"key\": \"UX-1\", \"summary\": \"Example task\", \"status\": {\"name\": \"In Review\", \"category\": \"In Progress\"}, \"assignee\": {\"display_name\": \"Example User\"}, \"priority\": {\"name\": \"High\"}, \"browse_url\": \"https://jira.example/browse/UX-1\"}], \"total\": 1}"
+    }
+  ]
+}

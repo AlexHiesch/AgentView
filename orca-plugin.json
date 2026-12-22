@@ -2,17 +2,17 @@
   "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
   "manifestVersion": 2,
   "execution": "trusted-worker",
-  "id": "agentdeck",
-  "name": "OmniView",
-  "version": "1.5.6",
-  "description": "Cross-worktree command center: mosaic up to 16 live agents, chats, bots, bot groups, and terminals from this computer and paired Orca servers into saved sessions.",
+  "id": "agentview",
+  "name": "AgentView",
+  "version": "1.7.0",
+  "description": "Cross-worktree command center: mosaic up to 16 live agents, chats, bots, bot groups, and terminals from this computer and paired Orca servers into saved AgentView sessions.",
   "author": {
     "name": "Alex Hiesch",
     "url": "https://github.com/AlexHiesch"
   },
-  "repository": "https://github.com/AlexHiesch/AgentDeck",
-  "homepage": "https://github.com/AlexHiesch/AgentDeck",
-  "license": "MIT",
+  "repository": "https://github.com/AlexHiesch/AgentView",
+  "homepage": "https://github.com/AlexHiesch/AgentView",
+  "license": "LicenseRef-MITNC-1.0",
   "engines": {
     "orca": ">=1.4.291"
   },
@@ -22,7 +22,7 @@
     "panels": [
       {
         "id": "command-center",
-        "title": "OmniView",
+        "title": "AgentView",
         "icon": {
           "path": "M3 3h8v8H3zM13 3h8v8h-8zM3 13h8v8H3zM13 13h8v8h-8z",
           "viewBox": "0 0 24 24",
@@ -35,8 +35,8 @@
     ],
     "commands": [
       {
-        "id": "deck.refresh",
-        "title": "OmniView: Refresh fleet"
+        "id": "agentview.refresh",
+        "title": "AgentView: Refresh fleet"
       }
     ],
     "events": [
@@ -55,12 +55,12 @@
     ],
     "statusBarItems": [
       {
-        "id": "deck-attention",
-        "text": "OmniView",
+        "id": "agentview-attention",
+        "text": "AgentView",
         "icon": "globe",
         "tone": "neutral",
-        "tooltip": "Open OmniView from the right sidebar",
-        "command": "deck.refresh"
+        "tooltip": "Open AgentView from the right sidebar",
+        "command": "agentview.refresh"
       }
     ],
     "settings": [
@@ -92,7 +92,7 @@
       {
         "key": "maxCatalogTerminals",
         "title": "Max terminals scanned per workspace",
-        "description": "Caps how many terminals OmniView lists from each workspace when building the catalog.",
+        "description": "Caps how many terminals AgentView lists from each workspace when building the catalog.",
         "type": "integer",
         "default": 50,
         "minimum": 1,
@@ -101,7 +101,7 @@
       {
         "key": "liveFleet",
         "title": "Live fleet sync",
-        "description": "Keep the fleet list current while OmniView is visible. Off: the list only updates on Refresh fleet.",
+        "description": "Keep the fleet list current while AgentView is visible. Off: the list only updates on Refresh fleet.",
         "type": "boolean",
         "default": true
       },
@@ -143,6 +143,9 @@
     },
     {
       "kind": "notifications:show"
+    },
+    {
+      "kind": "secrets:own"
     }
   ]
 }

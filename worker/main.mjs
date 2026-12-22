@@ -1,7 +1,8 @@
 /**
- * OmniView worker — fleet catalog (local + remote), screens, flexible layouts, attention.
+ * AgentView worker — fleet catalog (local + remote), screens, flexible layouts, attention.
  */
 
+import { registerJira } from './jira-sessions.mjs'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
@@ -27,26 +28,18 @@ import {
   readGroupDatabase
 } from './groups.mjs'
 import { interpretAgentShow, mergeLiveTerminal, pairedEnvironment } from './surface-state.mjs'
+import surfaceRouting from '../panel/surface-routing.js'
+const { surfaceHost, surfaceKey, surfaceAliases, findSurface } = surfaceRouting
+import agentIdentities from '../panel/agent-identities.js'
+const { normalizeAgentId } = agentIdentities
 
-const LAYOUT_KEY = 'deck.layout'
-const CATALOG_CACHE_KEY = 'deck.catalogCache'
+const LAYOUT_KEY = 'agentview.layout'
+const CATALOG_CACHE_KEY = 'agentview.catalogCache'
 const MAX_PANES = 16
-const PLUGIN_VERSION = '1.5.6'
+const PLUGIN_VERSION = '1.7.0'
 const CREATE_FRESH_MS = 20000
 const GROUP_LIST_UNSUPPORTED_MS = 10 * 60 * 1000
 
-/** Agents whose terminal transcripts `orca agent read` can parse. Everyone else is a live terminal. */
-const TRANSCRIPT_AGENTS = new Set([
-  'claude',
-  'openclaude',
-  'codex',
-  'copilot',
-  'grok',
-  'omp',
-  'opencode',
-  'opencode2',
-  'zcode'
-])
 /** Session ids Orca has already refused with agent_no_transcript. Later paints read the PTY. */
 const transcriptMiss = new Set()
 
@@ -94,13 +87,13 @@ const PANEL_ACTIVE_WINDOW_MS = 45000
 const SETTINGS_CACHE_MS = 5000
 
 /**
- * Agent ids Orca's host API accepts for launch/resume (plus a few aliases we
- * normalize). Used when agents.list has not reported yet — common for Codex
- * until its next turn — so terminal title / agentIdentity still classify.
- * @see agent.resume in plugin-host-api.md
+ * Known IDs for title-only inference when an agent has not reported yet.
+ * Explicit Orca identity fields and the installed roster are accepted dynamically.
  */
 const KNOWN_AGENT_IDS = [
   'claude',
+  'claude-agent-teams',
+  'cline',
   'codebuddy',
   'codex',
   'qoder',
@@ -114,6 +107,7 @@ const KNOWN_AGENT_IDS = [
   'mimo-code',
   'droid',
   'grok',
+  'goose',
   'devin',
   'omp',
   'prime-agent',
@@ -133,18 +127,7 @@ const KNOWN_AGENT_IDS = [
 
 const KNOWN_AGENT_IDS_BY_LENGTH = [...KNOWN_AGENT_IDS].sort((a, b) => b.length - a.length)
 
-const AGENT_ALIASES = {
-  'github-copilot': 'copilot',
-  github_copilot: 'copilot',
-  'openai-codex': 'codex',
-  openai: 'codex',
-  'claude-code': 'claude',
-  claude_code: 'claude',
-  'qwen': 'qwen-code',
-  'open-code': 'opencode',
-  'open_code': 'opencode'
-}
-const UI_KEY = 'deck.ui'
+const UI_KEY = 'agentview.ui'
 const BORDER_PALETTE = [
   '#3d9cf0',
   '#2ec4b6',
@@ -196,28 +179,33 @@ export default function activate(orca) {
       return fn(input, ctx)
     })
 
-  orca.commands.register('deck.refresh', async () => {
+  registerJira(orca, handle, {loadStore, saveStore, normalizeSession, makeEmptyPane, publicStore, activeLayoutView})
+
+  orca.commands.register('agentview.refresh', async () => {
     const value = await getCatalog(orca, { maxAgeMs: 0, forceCli: true })
     await pushAttentionStatus(orca)
     await broadcastCatalog(orca, value)
     const { catalog, meta } = value
-    return `OmniView: ${catalog.length} surfaces (${meta.localWorkspaces} local workspaces · ${meta.remoteSurfaces} remote surfaces).`
+    return `AgentView: ${catalog.length} surfaces (${meta.localWorkspaces} local workspaces · ${meta.remoteSurfaces} remote surfaces).`
   })
 
   orca.events.on('agent.status.changed', async (payload) => {
-    const key = payload.paneKey || payload.terminalId || `${payload.workspaceId}:${payload.receivedAt}`
+    const key = surfaceKey({ terminalId: payload.terminalId, hostId: payload.hostId || 'local' }) ||
+      JSON.stringify([payload.hostId || 'local', payload.paneKey || payload.workspaceId || '', payload.receivedAt || 0])
     attentionByPane.set(key, {
-      state: payload.state,
+      state: payload.state ?? null,
       workspaceId: payload.workspaceId ?? null,
-      terminalId: payload.terminalId,
-      title: payload.title,
+      hostId: payload.hostId || 'local',
+      terminalId: payload.terminalId ?? null,
+      title: payload.title ?? null,
       receivedAt: payload.receivedAt ?? Date.now()
     })
     const needsYou = payload.state === 'blocked' || payload.state === 'waiting'
-    orca.panels.post('deck.attention', {
+    orca.panels.post('agentview.attention', {
       paneKey: key,
-      state: payload.state,
+      state: payload.state ?? null,
       workspaceId: payload.workspaceId ?? null,
+      hostId: payload.hostId || 'local',
       terminalId: payload.terminalId ?? null,
       title: payload.title ?? null,
       needsYou,
@@ -226,7 +214,11 @@ export default function activate(orca) {
     await pushAttentionStatus(orca)
     if (payload.terminalId) {
       // The agent just did something: its next screen read should not wait out a backoff.
-      const entry = screens.get(String(payload.terminalId))
+      const target = resolveScreenTarget({
+        terminalId: payload.terminalId,
+        hostId: payload.hostId || 'local'
+      })
+      const entry = screens.get(surfaceKey({ ...target, chatId: null, sessionId: null }))
       if (entry) {
         entry.pending = true
         entry.nextAt = 0
@@ -237,7 +229,7 @@ export default function activate(orca) {
     if (needsYou) {
       try {
         await orca.host.call('notifications.show', {
-          title: 'OmniView — needs you',
+          title: 'AgentView — needs you',
           body: payload.title || payload.terminalId || 'An agent is waiting'
         })
       } catch {
@@ -260,7 +252,7 @@ export default function activate(orca) {
     if (panelActive()) scheduleFleetRefresh(orca, 1200)
   })
 
-  handle('deck.getState', async () => {
+  handle('agentview.getState', async () => {
     const [store, pollMs, fleetMs, ui] = await Promise.all([
       loadStore(orca),
       readPollMs(orca),
@@ -297,7 +289,7 @@ export default function activate(orca) {
     }
   })
 
-  handle('deck.refreshCatalog', async (input) => {
+  handle('agentview.refreshCatalog', async (input) => {
     // A manual refresh also re-runs the CLI tier (paired servers, bots).
     const value = input?.manual
       ? await getCatalog(orca, { maxAgeMs: 0, forceCli: true })
@@ -314,7 +306,7 @@ export default function activate(orca) {
     }
   })
 
-  handle('deck.setUi', async (input) => {
+  handle('agentview.setUi', async (input) => {
     const current = await loadUi(orca)
     const next = {
       ...current,
@@ -324,7 +316,7 @@ export default function activate(orca) {
     return { ui: next }
   })
 
-  handle('deck.setLayout', async (input) => {
+  handle('agentview.setLayout', async (input) => {
     const store = await loadStore(orca)
     const session = getActiveSession(store)
     const incoming = input?.layout && typeof input.layout === 'object' ? input.layout : {}
@@ -333,6 +325,7 @@ export default function activate(orca) {
       {
         id: session.id,
         name: session.name,
+        ticket: session.ticket,
         updatedAt: Date.now(),
         mode: incoming.mode ?? session.mode,
         cols: incoming.cols ?? session.cols,
@@ -349,13 +342,13 @@ export default function activate(orca) {
     return { layout: activeLayoutView(store), store: publicStore(store) }
   })
 
-  handle('deck.listSessions', async () => {
+  handle('agentview.listSessions', async () => {
     const store = await loadStore(orca)
     return { store: publicStore(store), layout: activeLayoutView(store) }
   })
 
   // Session ops are storage-only (no fleet rebuild) so New/Rename/Switch stay snappy.
-  handle('deck.createSession', async (input) => {
+  handle('agentview.createSession', async (input) => {
     const store = await loadStore(orca)
     const name = String(input?.name || '').trim() || uniqueSessionName(store, 'Session')
     const blank = normalizeSession(
@@ -373,7 +366,7 @@ export default function activate(orca) {
     return { layout: activeLayoutView(store), store: publicStore(store) }
   })
 
-  handle('deck.switchSession', async (input) => {
+  handle('agentview.switchSession', async (input) => {
     const store = await loadStore(orca)
     const id = String(input?.id || '')
     if (!store.sessions.some((s) => s.id === id)) {
@@ -385,7 +378,7 @@ export default function activate(orca) {
     return { layout: activeLayoutView(store), store: publicStore(store) }
   })
 
-  handle('deck.renameSession', async (input) => {
+  handle('agentview.renameSession', async (input) => {
     const store = await loadStore(orca)
     const id = String(input?.id || store.activeSessionId || '')
     const session = store.sessions.find((s) => s.id === id) || getActiveSession(store)
@@ -399,7 +392,7 @@ export default function activate(orca) {
     return { layout: activeLayoutView(store), store: publicStore(store) }
   })
 
-  handle('deck.duplicateSession', async (input) => {
+  handle('agentview.duplicateSession', async (input) => {
     const store = await loadStore(orca)
     const id = String(input?.id || store.activeSessionId || '')
     const source = store.sessions.find((s) => s.id === id) || getActiveSession(store)
@@ -418,7 +411,7 @@ export default function activate(orca) {
     return { layout: activeLayoutView(store), store: publicStore(store) }
   })
 
-  handle('deck.deleteSession', async (input) => {
+  handle('agentview.deleteSession', async (input) => {
     const store = await loadStore(orca)
     const id = String(input?.id || store.activeSessionId)
     if (store.sessions.length <= 1) {
@@ -435,7 +428,7 @@ export default function activate(orca) {
     return { layout: activeLayoutView(store), store: publicStore(store) }
   })
 
-  handle('deck.rebindPane', async (input) => {
+  handle('agentview.rebindPane', async (input) => {
     const store = await loadStore(orca)
     const session = getActiveSession(store)
     const pane = session.panes.find((p) => p.id === input?.paneId)
@@ -457,7 +450,7 @@ export default function activate(orca) {
     return { layout: activeLayoutView(store), store: publicStore(store) }
   })
 
-  handle('deck.addPane', async () => {
+  handle('agentview.addPane', async () => {
     const store = await loadStore(orca)
     const session = getActiveSession(store)
     if (session.panes.length >= MAX_PANES) {
@@ -471,7 +464,7 @@ export default function activate(orca) {
     return { layout: activeLayoutView(store), store: publicStore(store) }
   })
 
-  handle('deck.removePane', async (input) => {
+  handle('agentview.removePane', async (input) => {
     const store = await loadStore(orca)
     const session = getActiveSession(store)
     const id = input?.id ? String(input.id) : session.panes[session.panes.length - 1]?.id
@@ -488,7 +481,7 @@ export default function activate(orca) {
   })
 
   // Presets remain as quick templates; they also appear as sessions after migration.
-  handle('deck.savePreset', async (input) => {
+  handle('agentview.savePreset', async (input) => {
     const name = String(input?.name || '').trim() || 'Untitled'
     const store = await loadStore(orca)
     const session = getActiveSession(store)
@@ -498,7 +491,7 @@ export default function activate(orca) {
     return { layout: activeLayoutView(store), store: publicStore(store), presetId: session.id }
   })
 
-  handle('deck.loadPreset', async (input) => {
+  handle('agentview.loadPreset', async (input) => {
     const store = await loadStore(orca)
     const id = String(input?.id || '')
     if (!store.sessions.some((s) => s.id === id)) {
@@ -509,7 +502,7 @@ export default function activate(orca) {
     return { layout: activeLayoutView(store), store: publicStore(store) }
   })
 
-  handle('deck.deletePreset', async (input) => {
+  handle('agentview.deletePreset', async (input) => {
     const store = await loadStore(orca)
     const id = String(input?.id || store.activeSessionId)
     if (store.sessions.length <= 1) {
@@ -521,7 +514,7 @@ export default function activate(orca) {
     return { layout: activeLayoutView(store), store: publicStore(store) }
   })
 
-  handle('deck.applyGrid', async (input) => {
+  handle('agentview.applyGrid', async (input) => {
     const cols = clampInt(input?.cols, 1, 4, 2)
     const rows = clampInt(input?.rows, 1, 4, 2)
     const store = await loadStore(orca)
@@ -536,7 +529,7 @@ export default function activate(orca) {
     return { layout: activeLayoutView(store), store: publicStore(store) }
   })
 
-  handle('deck.focus', async (input) => {
+  handle('agentview.focus', async (input) => {
     let terminalId = String(input?.terminalId || '')
     const workspaceId = input?.workspaceId ? String(input.workspaceId) : null
     // The arrow only reveals a surface that is already open. Wake (or the
@@ -586,7 +579,7 @@ export default function activate(orca) {
         }
         const environment = environmentForChat(target)
         const ws =
-          workspaceId || target.workspaceId || shown?.workspaceId || workspaceIdForSession(target.chatId || target.sessionId)
+          workspaceId || target.workspaceId || shown?.workspaceId || workspaceIdForSession(target.chatId || target.sessionId, target)
         // A paired-server chat used to stop here ("open it in the window that runs it")
         // even when this desktop can show that workspace. An asleep local session
         // must not take this path: opening the workspace starts the conversation again.
@@ -649,7 +642,7 @@ export default function activate(orca) {
     return { focused: false, reason: switched.error || reason, openedWorkspace }
   })
 
-  handle('deck.openWorkspace', async (input) => {
+  handle('agentview.openWorkspace', async (input) => {
     const workspaceId = String(input?.workspaceId || '')
     if (!workspaceId) {
       throw Object.assign(new Error('workspaceId required'), { code: 'invalid_params' })
@@ -658,17 +651,17 @@ export default function activate(orca) {
     return { opened: true }
   })
 
-  handle('deck.creationOptions', async (input) => {
+  handle('agentview.creationOptions', async (input) => {
     await listCliRoutes(false).catch(() => null)
     const workspaces = await listCreationWorkspaces(orca)
     const workspaceId = input?.workspaceId ? String(input.workspaceId) : ''
-    const workspace = workspaces.find((item) => item.id === workspaceId) || null
+    const workspace = workspaces.find((item) => item.id === workspaceId && (!input?.hostId || item.hostId === input.hostId)) || null
     if (!workspace) return { workspaces, agents: [], agentsError: null }
     const listed = await listInstalledAgents(workspace)
     return { workspaces, agents: listed.agents, agentsError: listed.error }
   })
 
-  handle('deck.createInPane', async (input) => {
+  handle('agentview.createInPane', async (input) => {
     const kind = input?.kind === 'agent' ? 'agent' : 'terminal'
     const paneId = String(input?.paneId || '')
     const workspaceId = String(input?.workspaceId || '')
@@ -677,7 +670,7 @@ export default function activate(orca) {
     }
     await listCliRoutes(false).catch(() => null)
     const workspaces = await listCreationWorkspaces(orca)
-    const workspace = workspaces.find((item) => item.id === workspaceId)
+    const workspace = workspaces.find((item) => item.id === workspaceId && (!input?.hostId || item.hostId === input.hostId))
     if (!workspace) {
       throw Object.assign(new Error('Workspace is not on this Orca'), { code: 'invalid_params' })
     }
@@ -704,7 +697,7 @@ export default function activate(orca) {
     return { layout: activeLayoutView(store), store: publicStore(store), surface }
   })
 
-  handle('deck.send', async (input) => {
+  handle('agentview.send', async (input) => {
     const target = normalizeTarget(input)
     const text = String(input?.text ?? '')
     if (!target) {
@@ -755,7 +748,7 @@ export default function activate(orca) {
     return { accepted: true, screen: null, via: sent.via, key }
   })
 
-  handle('deck.copyContext', async (input) => {
+  handle('agentview.copyContext', async (input) => {
     const terminalId = String(input?.terminalId || '')
     const workspaceId = input?.workspaceId ? String(input.workspaceId) : null
     let screen = null
@@ -778,9 +771,9 @@ export default function activate(orca) {
   })
 
   // Returns only screens the panel does not have yet (by rev). Reads run in the
-  // background and arrive as `deck.screens` posts, so one slow pane never holds
+  // background and arrive as `agentview.screens` posts, so one slow pane never holds
   // back the others.
-  handle('deck.readScreens', async (input) => {
+  handle('agentview.readScreens', async (input) => {
     /** @type {Array<{ key: string, target: ScreenTarget }>} */
     const targets = []
     const seen = new Set()
@@ -868,13 +861,13 @@ async function pushAttentionStatus(orca) {
   const count = needing.length
   try {
     await orca.host.call('statusBar.update', {
-      id: 'deck-attention',
-      text: count > 0 ? `OmniView ${count}` : 'OmniView',
+      id: 'agentview-attention',
+      text: count > 0 ? `AgentView ${count}` : 'AgentView',
       tone: count > 0 ? 'warning' : 'neutral',
       tooltip:
         count > 0
-          ? `${count} agent${count === 1 ? '' : 's'} need you — open OmniView in the right sidebar`
-          : 'Open OmniView from the right sidebar',
+          ? `${count} agent${count === 1 ? '' : 's'} need you — open AgentView in the right sidebar`
+          : 'Open AgentView from the right sidebar',
       visible: true
     })
   } catch {
@@ -887,7 +880,12 @@ function serializeAttention() {
   const out = {}
   for (const [key, value] of attentionByPane) {
     out[key] = {
-      ...value,
+      state: value.state ?? null,
+      workspaceId: value.workspaceId ?? null,
+      hostId: value.hostId || 'local',
+      terminalId: value.terminalId ?? null,
+      title: value.title ?? null,
+      receivedAt: value.receivedAt ?? null,
       needsYou: value.state === 'blocked' || value.state === 'waiting'
     }
   }
@@ -963,6 +961,7 @@ function publicStore(store) {
     sessions: store.sessions.map((s) => ({
       id: s.id,
       name: s.name,
+      ticket: s.ticket || null,
       updatedAt: s.updatedAt,
       mode: s.mode,
       cols: s.cols,
@@ -998,6 +997,7 @@ function activeLayoutView(store) {
   const session = getActiveSession(store)
   return {
     version: 3,
+    ticket: session.ticket || null,
     mode: session.mode,
     cols: session.cols,
     rows: session.rows,
@@ -1050,15 +1050,10 @@ function bindingFromSurface(surface) {
  *   so paired-server and bot rows may simply be missing from this snapshot.
  */
 function reconcileStore(store, catalog, opts = {}) {
-  /** @type {Map<string, object>} */
-  const byTerminal = new Map()
-  for (const row of catalog) {
-    if (row.terminalId) byTerminal.set(String(row.terminalId), row)
-  }
   let changed = false
   for (const session of store.sessions) {
     for (const pane of session.panes) {
-      const next = reconcileBinding(pane.binding, catalog, byTerminal, opts)
+      const next = reconcileBinding(pane.binding, catalog, null, opts)
       if (next === pane.binding) continue
       if (JSON.stringify(pane.binding) !== JSON.stringify(next)) {
         pane.binding = next
@@ -1074,7 +1069,7 @@ function isRemoteBinding(binding) {
   return hostId.startsWith('runtime:') || binding.hostKind === 'runtime'
 }
 
-export function reconcileBinding(binding, catalog, byTerminal, opts = {}) {
+export function reconcileBinding(binding, catalog, _byTerminal, opts = {}) {
   if (!binding) return null
   const next = { ...binding, stale: null }
   const ok = (hit) => {
@@ -1088,32 +1083,8 @@ export function reconcileBinding(binding, catalog, byTerminal, opts = {}) {
     return merged
   }
 
-  // A group can carry its hidden folder as workspaceId. Match the group before
-  // that folder is mistaken for a missing terminal.
-  if (binding.groupId) {
-    const sameGroup = catalog.filter((c) => c.kind === 'group' && c.groupId === binding.groupId)
-    const hit =
-      sameGroup.find((c) => (c.botOn || null) === (binding.botOn || null)) ||
-      sameGroup.find((c) => c.hostId === binding.hostId) ||
-      (binding.botOn ? null : sameGroup[0])
-    if (hit) return ok(hit)
-  } else if (binding.terminalId) {
-    const hit = byTerminal.get(String(binding.terminalId))
-    if (hit) return ok(hit)
-  } else if (binding.chatId) {
-    const hit = catalog.find((c) => c.chatId === binding.chatId)
-    if (hit) return ok(hit)
-  } else if (binding.botAddress) {
-    // A chat bot has no terminal; it is the same bot while its address (and server) match.
-    const sameName = catalog.filter(
-      (c) => !c.terminalId && !c.chatId && c.botAddress === binding.botAddress
-    )
-    const hit =
-      sameName.find((c) => (c.botOn || null) === (binding.botOn || null)) ||
-      sameName.find((c) => c.hostId === binding.hostId) ||
-      (binding.botOn ? null : sameName[0])
-    if (hit) return ok(hit)
-  }
+  const hit = findSurface(binding, catalog)
+  if (hit) return ok(hit)
 
   // Just created: the next catalog scan has not seen it yet. Leave the binding alone.
   if (Number(binding.freshUntil) > Date.now()) {
@@ -1324,6 +1295,7 @@ function normalizeSession(raw, fallbackName = 'Session') {
   return {
     id: String(source.id || `session-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`),
     name: String(source.name || fallbackName),
+    ticket: source.ticket && typeof source.ticket === 'object' ? structuredClone(source.ticket) : null,
     updatedAt: Number(source.updatedAt) || Date.now(),
     mode,
     cols,
@@ -1423,10 +1395,8 @@ function escapeRegExp(value) {
 
 /** Exact / alias normalize — no fuzzy title matching. */
 function normalizeAgentIdExact(value) {
-  if (value == null) return null
-  const raw = String(value).trim().toLowerCase()
+  const raw = normalizeAgentId(value)
   if (!raw) return null
-  if (AGENT_ALIASES[raw]) return AGENT_ALIASES[raw]
   if (KNOWN_AGENT_IDS.includes(raw)) return raw
   return null
 }
@@ -1446,6 +1416,8 @@ function inferAgentId(...parts) {
     .map((p) => String(p))
     .join(' · ')
   if (!blob) return null
+  if (/(?:^|[^a-z0-9])oh[- ]?my[- ]?pi(?:[^a-z0-9]|$)/i.test(blob)) return 'omp'
+  if (/(?:^|[^a-z0-9])agy(?:[^a-z0-9]|$)/i.test(blob)) return 'antigravity'
   for (const id of KNOWN_AGENT_IDS_BY_LENGTH) {
     const re = new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(id)}(?:[^a-z0-9]|$)`, 'i')
     if (re.test(blob)) return id
@@ -1468,8 +1440,8 @@ function resolveSurfaceAgent(term, listedAgent) {
     term?.agentName ||
     null
   const agentId =
-    normalizeAgentIdExact(fromList) ||
-    normalizeAgentIdExact(fromTerm) ||
+    normalizeAgentId(fromList) ||
+    normalizeAgentId(fromTerm) ||
     inferAgentId(
       fromList,
       fromTerm,
@@ -1500,7 +1472,9 @@ function resolveSurfaceAgent(term, listedAgent) {
     agentId,
     title: listedAgent?.title || term?.paneTitle || term?.title || term?.name || null,
     state: listedAgent?.state || listedAgent?.agentState || null,
-    sessionId: listedAgent?.sessionId || listedAgent?.orcaSessionId || null,
+    // agents.list.sessionId is for agent.resume (the provider's id), not agent read.
+    // The CLI fleet supplies the Orca-owned id for terminal transcripts.
+    sessionId: listedAgent?.orcaSessionId || null,
     taskTitle: task?.title || null,
     botSignal
   }
@@ -1540,9 +1514,6 @@ const fleet = {
   persistTimer: null,
   refreshTimer: null
 }
-
-/** terminalId → hostId, so reads and sends can route without the panel's help. */
-const terminalHosts = new Map()
 
 /** hostId → display name learned from `orca host list`. */
 const hostLabels = new Map()
@@ -1606,16 +1577,8 @@ function commitFleet(orca, value) {
   fleet.value = value
   fleet.at = Date.now()
   fleet.sig = sig
-  indexTerminalHosts(value.catalog)
   if (changed) schedulePersistCatalog(orca)
   return changed
-}
-
-function indexTerminalHosts(catalog) {
-  terminalHosts.clear()
-  for (const row of catalog) {
-    if (row.terminalId) terminalHosts.set(String(row.terminalId), row.hostId || 'local')
-  }
 }
 
 function catalogSignature(value) {
@@ -1624,6 +1587,7 @@ function catalogSignature(value) {
       c.id,
       c.terminalId,
       c.chatId,
+      c.sessionId,
       c.kind,
       c.label,
       c.agent,
@@ -1650,7 +1614,7 @@ async function broadcastCatalog(orca, value) {
   if (reconcileStore(store, value.catalog, { partial: Boolean(value.meta?.partial) })) {
     await saveStore(orca, store)
   }
-  orca.panels.post('deck.catalog', {
+  orca.panels.post('agentview.catalog', {
     catalog: value.catalog,
     meta: value.meta,
     layout: activeLayoutView(store),
@@ -1722,7 +1686,6 @@ async function restoreCatalogCache(orca) {
     }
     fleet.sig = catalogSignature(fleet.value)
     fleet.persistedSig = fleet.sig
-    indexTerminalHosts(cached.catalog)
   } catch (error) {
     orca.log(`catalog cache read failed: ${error?.message || error}`)
   }
@@ -1941,7 +1904,7 @@ function composeCatalog(orca, host) {
   /** @type {Map<string, object>} */
   const byTerminal = new Map()
   for (const row of catalog) {
-    if (row.terminalId) byTerminal.set(String(row.terminalId), row)
+    if (row.terminalId) byTerminal.set(surfaceKey({ ...row, chatId: null, sessionId: null }), row)
   }
 
   for (const cliRow of cliFleet.rows) {
@@ -1949,10 +1912,11 @@ function composeCatalog(orca, host) {
       catalog.push({ ...cliRow })
       continue
     }
-    const existing = byTerminal.get(String(cliRow.terminalId))
+    const terminalKey = surfaceKey({ ...cliRow, chatId: null, sessionId: null })
+    const existing = byTerminal.get(terminalKey)
     if (!existing) {
       const copy = { ...cliRow }
-      byTerminal.set(String(cliRow.terminalId), copy)
+      byTerminal.set(terminalKey, copy)
       catalog.push(copy)
       continue
     }
@@ -2032,7 +1996,8 @@ function applySurfacePatch(existing, patch) {
     existing.agent = normalizeAgentIdExact(patch.agent) || existing.agent || patch.agent
   }
   if (patch.agentState && !existing.agentState) existing.agentState = patch.agentState
-  if (patch.sessionId && !existing.sessionId) existing.sessionId = patch.sessionId
+  if (patch.sessionId) existing.sessionId = patch.sessionId
+  if (patch.paneKey) existing.paneKey = patch.paneKey
   if (patch.taskTitle && !existing.taskTitle) existing.taskTitle = patch.taskTitle
   if (patch.label && existing.label === existing.terminalId) existing.label = patch.label
   if (patch.botAddress) {
@@ -2393,14 +2358,15 @@ function rowsFromRouteScan(route, worktrees, terminals, agentList = []) {
       } else if (agent.orcaSessionId) {
         const chatId = String(agent.orcaSessionId)
         // Prefer attaching the session id to the worktree's existing agent terminal over a duplicate chat card.
-        const existing = rows.find(
+        const candidates = rows.filter(
           (r) =>
             r.terminalId &&
             r.kind === 'agent' &&
             String(r.workspaceId || '') === String(agent.worktreeId || '') &&
             (!agent.agent || !r.agent || r.agent === agent.agent)
         )
-        if (existing) {
+        const existing = candidates.length === 1 ? candidates[0] : null
+        if (existing && (!existing.sessionId || existing.sessionId === chatId)) {
           if (!existing.sessionId) existing.sessionId = chatId
           continue
         }
@@ -2415,8 +2381,8 @@ function rowsFromRouteScan(route, worktrees, terminals, agentList = []) {
 
 function cliSurfaceRow(route, tid, ws, term, agent) {
   const agentId =
-    normalizeAgentIdExact(agent?.agentType) ||
-    normalizeAgentIdExact(term?.agentIdentity) ||
+    normalizeAgentId(agent?.agentType) ||
+    normalizeAgentId(term?.agentIdentity) ||
     inferAgentId(agent?.agentType, term?.agentIdentity, term?.paneTitle, term?.title)
   const botName = ws?.bot ? String(ws.bot) : null
   const wsId = ws?.worktreeId || ws?.id || term?.worktreeId || null
@@ -2428,6 +2394,8 @@ function cliSurfaceRow(route, tid, ws, term, agent) {
     id: `${route.key}:${wsId || ''}::${tid}`,
     workspaceId: wsId ? String(wsId) : null,
     terminalId: tid,
+    paneKey: term?.recordedPaneKey ||
+      (term?.tabId != null && term?.leafId != null ? `${term.tabId}:${term.leafId}` : agent?.paneKey) || null,
     chatId: null,
     kind: botName ? 'bot' : agentId ? 'agent' : 'terminal',
     label:
@@ -2459,7 +2427,7 @@ function cliSurfaceRow(route, tid, ws, term, agent) {
 }
 
 function cliChatRow(route, chatId, ws, agent) {
-  const agentId = normalizeAgentIdExact(agent?.agentType) || inferAgentId(agent?.agentType)
+  const agentId = normalizeAgentId(agent?.agentType) || inferAgentId(agent?.agentType)
   const botName = ws?.bot ? String(ws.bot) : null
   const wsId = ws?.worktreeId || ws?.id || null
   const workspaceName = ws?.displayName || wsId || route.label
@@ -2720,7 +2688,8 @@ async function listCreationWorkspaces(orca) {
         id: String(workspace.id),
         name: workspace.name || String(workspace.id),
         branch: workspace.branch || null,
-        projectName: workspace.project || null,
+        projectName: typeof workspace.project === 'string' ? workspace.project : workspace.project?.name || workspace.repo || null,
+        path: workspace.path || workspace.cwd || (String(workspace.id).includes('::') ? String(workspace.id).split('::').slice(1).join('::') : null),
         hostId: host.hostId,
         hostKind: host.hostKind,
         hostLabel: host.hostLabel,
@@ -2749,7 +2718,7 @@ async function createTerminalInWorkspace(orca, workspace, title) {
   const args = ['terminal', 'create', '--worktree', worktreeSelector(workspace.id), '--json']
   if (title) args.push('--title', title)
   // No --focus. A headless paired server throws "No renderer window", and focus
-  // would cover OmniView. Local interactive creates are renderer-backed, so the
+  // would cover AgentView. Local interactive creates are renderer-backed, so the
   // shell starts at the window's columns instead of an 80×24 background PTY.
   const created = await runOrca(args, { environment, timeoutMs: 20000 })
   const described = created.ok ? describeLaunch(created.payload) : null
@@ -2906,7 +2875,7 @@ async function botAvatarThumb(folder, botId, version) {
   const info = await stat(source).catch(() => null)
   if (!info) return null
   const safe = `${botId}-${version}`.replace(/[^\w.-]+/g, '_').slice(0, 120)
-  const dir = join(tmpdir(), 'agentdeck-avatars')
+  const dir = join(tmpdir(), 'agentview-avatars')
   const thumb = join(dir, `${safe}-${BOT_AVATAR_THUMB_PX}.png`)
   if (avatarThumbs.has(thumb)) return avatarThumbs.get(thumb)
 
@@ -2966,7 +2935,7 @@ function firstParagraph(text) {
 
 /**
  * Orca CLI almost always wraps payloads as `{ ok, result }` (sometimes `data`).
- * Older builds only looked at top-level keys, so bot/host/worktree lists
+ * Older AgentView only looked at top-level keys, so bot/host/worktree lists
  * parsed as empty even when the CLI succeeded.
  */
 function unwrapCliPayload(payload) {
@@ -3201,7 +3170,7 @@ function spawnOrca(args, opts) {
     const started = Date.now()
     const argv = [...args]
     // `--environment <id>` sends the call to a paired Orca server; `local` pins it here.
-    if (opts.environment) argv.push('--environment', String(opts.environment))
+    argv.push('--environment', String(opts.environment || 'local'))
     const timeoutMs = opts.timeoutMs || 8000
     let settled = false
     const finish = (result) => {
@@ -3280,7 +3249,7 @@ function spawnOrca(args, opts) {
 
 function formatContextText(context) {
   const lines = [
-    `OmniView context`,
+    `AgentView context`,
     `kind: ${context.kind || 'unknown'}`,
     `label: ${context.label || ''}`,
     `workspace: ${context.workspaceName || context.workspaceId || ''}`,
@@ -3508,7 +3477,7 @@ function setScreen(orca, key, entry, text, source, state = null) {
         }
       }
       if (Object.keys(payload).length) {
-        orca.panels.post('deck.screens', { screens: payload, at: Date.now() })
+        orca.panels.post('agentview.screens', { screens: payload, at: Date.now() })
       }
     }, SCREEN_PUSH_BATCH_MS)
   }
@@ -3526,15 +3495,7 @@ function screenPayload(entry) {
 
 /** Same key the panel computes for a binding. */
 function screenKeyOf(target) {
-  // A group room is not the hidden folder's terminal, and not a member's chat.
-  if (target?.groupId) return `group:${target.botOn || 'local'}:${target.groupId}`
-  // Prefer a session transcript key when we have one: agent read works for chats and
-  // for named terminal agents, and does not need a live PTY on a sleepy remote.
-  if (target?.chatId) return `chat:${target.chatId}`
-  if (target?.sessionId) return `chat:${target.sessionId}`
-  if (target?.terminalId) return String(target.terminalId)
-  if (target?.botAddress) return `bot:${target.botOn || 'local'}:${target.botAddress}`
-  return null
+  return surfaceKey(target)
 }
 
 function normalizeTarget(raw) {
@@ -3560,16 +3521,7 @@ function normalizeTarget(raw) {
 }
 
 function fleetRowForTarget(target) {
-  if (!target) return null
-  return [...(cliFleet.rows || []), ...(fleet.value?.catalog || [])].find(
-    (r) =>
-      (target.groupId &&
-        r.groupId === target.groupId &&
-        (r.botOn || null) === (target.botOn || null)) ||
-      (target.terminalId && r.terminalId === target.terminalId) ||
-      (target.sessionId && (r.sessionId === target.sessionId || r.chatId === target.sessionId)) ||
-      (target.chatId && (r.chatId === target.chatId || r.sessionId === target.chatId))
-  )
+  return findSurface(target, [...(cliFleet.rows || []), ...(fleet.value?.catalog || [])])
 }
 
 /** Attach a late sessionId, agent, and terminal from the fleet so keys and fallbacks line up. */
@@ -3580,14 +3532,14 @@ function resolveScreenTarget(target) {
   return {
     ...target,
     terminalId: target.terminalId || row.terminalId || null,
-    sessionId: target.sessionId || (!target.chatId && row.sessionId ? String(row.sessionId) : target.sessionId),
+    sessionId: row.sessionId || (target.terminalId ? null : target.sessionId) || null,
     kind: target.kind || row.kind || null,
     agent: target.agent || row.agent || null,
     groupId: target.groupId || row.groupId || null,
     groupRevision: target.groupRevision || row.groupRevision || null,
     workspaceId: target.workspaceId || row.workspaceId || null,
-    botOn: target.botOn || row.botOn || null,
-    hostId: target.hostId || row.hostId || null
+    botOn: row.botOn || null,
+    hostId: surfaceHost(row)
   }
 }
 
@@ -3595,13 +3547,12 @@ function sessionKeyOf(target) {
   return target?.chatId || target?.sessionId || null
 }
 
-/** Pi and other harnesses have no transcript file. A missing Claude transcript is the same. */
+/** The owning Orca decides transcript support; a refused transcript falls back to its terminal. */
 function wantsTerminalScreen(target) {
   if (!target?.terminalId) return false
   if (target.botAddress && !target.terminalId) return false
   const id = sessionKeyOf(target)
-  if (id && transcriptMiss.has(String(id))) return true
-  if (target.agent && !TRANSCRIPT_AGENTS.has(String(target.agent))) return true
+  if (id && transcriptMiss.has(surfaceKey({ ...target, chatId: id }))) return true
   return false
 }
 
@@ -3627,15 +3578,13 @@ function resolveCliEnvironment(...hints) {
 function liveTerminalId(explicit, target) {
   const rows = [...(cliFleet.rows || []), ...(fleet.value?.catalog || [])]
   const wanted = explicit ? String(explicit) : ''
-  if (wanted && rows.some((row) => row.terminalId && String(row.terminalId) === wanted)) return wanted
+  const hit = findSurface({ ...target, terminalId: wanted || target?.terminalId }, rows)
+  if (hit?.terminalId) return String(hit.terminalId)
   const id = target?.chatId || target?.sessionId
   // A shell has no session. Focusing it does not reopen a saved conversation.
   if (wanted && !id) return wanted
   if (!id) return null
-  const hit = rows.find(
-    (row) => row.terminalId && (row.sessionId === id || row.chatId === id)
-  )
-  return hit ? String(hit.terminalId) : null
+  return null
 }
 
 /** Where `agent show` says this session is. Null when the command cannot answer. */
@@ -3653,7 +3602,23 @@ async function showAgentPlace(target) {
 
 /** Where a chat or bot is answered from: a paired server, or null for this computer. */
 function environmentForChat(target) {
-  return resolveCliEnvironment(target.hostId, target.botOn)
+  // Bindings saved before a remote route was fully indexed can retain a local
+  // host id. The fleet row for this session/terminal is the authoritative route.
+  const row = fleetRowForTarget(target)
+  return environmentForSurface(row || target)
+}
+
+function environmentForSurface(target) {
+  const host = surfaceHost(target)
+  if (host.startsWith('runtime:')) return resolveCliEnvironment(host)
+  // Collection keys (bots/groups), local and SSH workspace ids are never
+  // paired-server selectors. A known local route also overrides stale hints.
+  if (target?.routeKey === 'local' || host === 'local' || host.startsWith('ssh:')) return null
+  const route = (cliFleet.routes?.list || []).find(
+    (candidate) => candidate.environment &&
+      [candidate.environment, candidate.name, candidate.label].includes(host)
+  )
+  return route?.environment || null
 }
 
 /** `bot chats open` / `terminal switch` JSON: did a window actually move? */
@@ -3666,12 +3631,10 @@ function cliSaysFocused(payload) {
   return null
 }
 
-function workspaceIdForSession(chatId) {
+function workspaceIdForSession(chatId, target = {}) {
   const id = String(chatId || '')
   if (!id) return null
-  const row = [...(cliFleet.rows || []), ...(fleet.value?.catalog || [])].find(
-    (r) => r.workspaceId && (r.chatId === id || r.sessionId === id)
-  )
+  const row = fleetRowForTarget({ ...target, chatId: id })
   return row?.workspaceId ? String(row.workspaceId) : null
 }
 
@@ -3698,7 +3661,7 @@ async function openBotInThisWindow(orca, target, openedWorkspace) {
   if (!environment && cliSaysFocused(opened.payload) !== false) {
     return { focused: true, openedWorkspace, via: 'cli' }
   }
-  let workspaceId = workspaceIdForSession(chatId)
+  let workspaceId = workspaceIdForSession(chatId, target)
   if (!workspaceId) {
     const shown = await runOrca(['agent', 'show', String(chatId), '--json'], {
       environment,
@@ -3732,7 +3695,9 @@ async function openBotInThisWindow(orca, target, openedWorkspace) {
 
 /** The paired-server environment a terminal lives on, or null for this runtime. */
 function environmentForTerminal(terminalId, hostHint) {
-  return resolveCliEnvironment(terminalHosts.get(String(terminalId)) || hostHint || null)
+  const target = { terminalId, hostId: hostHint || 'local' }
+  const row = fleetRowForTarget(target)
+  return environmentForSurface(row || target)
 }
 
 /** Terminals whose output changed recently share the rendered-frame budget. */
@@ -3756,13 +3721,7 @@ function renderedFrameInterval(priority) {
  * @returns {Promise<void>}
  */
 function screenAliasesFor(target, key) {
-  const aliases = new Set([key].filter(Boolean))
-  if (target?.groupId) aliases.add(`group:${target.botOn || 'local'}:${target.groupId}`)
-  if (target?.terminalId) aliases.add(String(target.terminalId))
-  if (target?.chatId) aliases.add(`chat:${target.chatId}`)
-  if (target?.sessionId) aliases.add(`chat:${target.sessionId}`)
-  if (target?.botAddress) aliases.add(`bot:${target.botOn || 'local'}:${target.botAddress}`)
-  return [...aliases]
+  return [...new Set([key, ...surfaceAliases(target)].filter(Boolean))]
 }
 
 function refreshScreen(orca, target, opts = {}) {
@@ -3777,8 +3736,8 @@ function refreshScreen(orca, target, opts = {}) {
     if (opts.force || opts.priority || entry.state === 'working') entry.again = opts
     return entry.inflight
   }
-  // Chats and transcript-backed agents use `agent read`. Pi and a missing
-  // transcript fall through to the live terminal; that is the screen Orca can show.
+  // Ask Orca for transcripts when a session ID is available. A refused
+  // transcript falls through to the owning host's live terminal.
   const sessionChatId = resolved.chatId || resolved.sessionId || null
   const isGroup = Boolean(resolved.groupId || resolved.kind === 'group')
   const isBot = Boolean(resolved.botAddress && !resolved.terminalId)
@@ -3814,16 +3773,18 @@ async function refreshAgentTerminalScreen(orca, key, entry, target, opts) {
   }
   const sessionId = await lookupSessionIdForTerminal(target.terminalId, environment, opts)
   if (sessionId) {
-    entry.aliases = screenAliasesFor({ ...target, sessionId }, `chat:${sessionId}`)
+    const chatTarget = { ...target, sessionId, chatId: sessionId }
+    const chatKey = screenKeyOf(chatTarget)
+    entry.aliases = screenAliasesFor(chatTarget, chatKey)
     await refreshChatScreen(
       orca,
-      `chat:${sessionId}`,
-      screenEntry(`chat:${sessionId}`),
-      { ...target, sessionId, chatId: sessionId },
+      chatKey,
+      screenEntry(chatKey),
+      chatTarget,
       opts
     )
     // Keep the terminal-keyed entry in sync for panes that have not remounted yet.
-    const chatEntry = screens.get(`chat:${sessionId}`)
+    const chatEntry = screens.get(chatKey)
     if (chatEntry?.text != null) {
       setScreen(orca, key, entry, chatEntry.text, chatEntry.source, chatEntry.state)
     }
@@ -3843,7 +3804,8 @@ async function refreshAgentTerminalScreen(orca, key, entry, target, opts) {
 }
 
 async function lookupSessionIdForTerminal(terminalId, environment, opts = {}) {
-  const existing = resolveScreenTarget({ terminalId })
+  const target = { terminalId, hostId: hostHintFromEnv(environment) || 'local' }
+  const existing = resolveScreenTarget(target)
   if (existing?.sessionId) return String(existing.sessionId)
   const result = await runOrca(['agent', 'list', '--json'], {
     environment: environment || undefined,
@@ -3853,27 +3815,22 @@ async function lookupSessionIdForTerminal(terminalId, environment, opts = {}) {
   })
   if (!result.ok) return null
   const agents = extractArray(result.payload, ['agents'])
-  const row =
-    [...(cliFleet.rows || []), ...(fleet.value?.catalog || [])].find((r) => r.terminalId === terminalId) ||
-    null
-  for (const agent of agents) {
-    if (!agent?.orcaSessionId || agent.kind === 'chat') continue
-    if (row?.workspaceId && agent.worktreeId && String(agent.worktreeId) !== String(row.workspaceId)) {
-      continue
-    }
-    if (row?.agent && agent.agent && row.agent !== agent.agent) continue
-    // paneKey match when the fleet row remembered it
-    if (agent.paneKey && row?.paneKey && String(agent.paneKey) !== String(row.paneKey)) continue
-    const sessionId = String(agent.orcaSessionId)
-    if (row) row.sessionId = sessionId
-    return sessionId
+  const row = fleetRowForTarget(target)
+  const exact = agents.find((agent) => agent?.orcaSessionId && agent.kind !== 'chat' && (
+    agentTerminalHandle(agent) === terminalId ||
+    (row?.paneKey && agent.paneKey && String(agent.paneKey) === String(row.paneKey))
+  ))
+  if (exact) {
+    if (row) row.sessionId = String(exact.orcaSessionId)
+    return String(exact.orcaSessionId)
   }
   // Single terminal agent on that host/worktree — take it.
   const candidates = agents.filter(
     (a) =>
       a?.orcaSessionId &&
       a.kind !== 'chat' &&
-      (!row?.workspaceId || !a.worktreeId || String(a.worktreeId) === String(row.workspaceId))
+      (!row?.workspaceId || !a.worktreeId || String(a.worktreeId) === String(row.workspaceId)) &&
+      (!row?.agent || !a.agent || row.agent === a.agent)
   )
   if (candidates.length === 1) {
     const sessionId = String(candidates[0].orcaSessionId)
@@ -3884,9 +3841,10 @@ async function lookupSessionIdForTerminal(terminalId, environment, opts = {}) {
 }
 
 async function doRefreshScreen(orca, terminalId, entry, hostHint, opts) {
+  const key = surfaceKey({ terminalId, hostId: hostHint || 'local' })
   const environment = environmentForTerminal(terminalId, hostHint)
   if (environment) {
-    await refreshScreenViaCli(orca, terminalId, entry, environment, opts, null)
+    await refreshScreenViaCli(orca, terminalId, entry, environment, { ...opts, screenKey: key }, null)
     return
   }
 
@@ -3906,7 +3864,7 @@ async function doRefreshScreen(orca, terminalId, entry, hostHint, opts) {
 
   if (probe == null) {
     // Not a terminal of this runtime (or it is gone); the CLI may still reach it.
-    await refreshScreenViaCli(orca, terminalId, entry, null, opts, probeError)
+    await refreshScreenViaCli(orca, terminalId, entry, null, { ...opts, screenKey: key }, probeError)
     return
   }
 
@@ -3922,7 +3880,7 @@ async function doRefreshScreen(orca, terminalId, entry, hostHint, opts) {
     entry.pending = false
     // The raw stream is the unwrapped scrollback (often 80 columns). Don't put it
     // back over a frame that already has the window's layout.
-    if (!hasRenderedFrame(entry)) setScreen(orca, terminalId, entry, streamText, 'host-stream')
+    if (!hasRenderedFrame(entry)) setScreen(orca, key, entry, streamText, 'host-stream')
     return
   }
 
@@ -3932,7 +3890,7 @@ async function doRefreshScreen(orca, terminalId, entry, hostHint, opts) {
     (entry.pending && now - entry.cliAt >= renderedFrameInterval(opts.priority))
   if (!due) return
 
-  if (entry.text == null) setScreen(orca, terminalId, entry, '… opening terminal', 'loading')
+  if (entry.text == null) setScreen(orca, key, entry, '… opening terminal', 'loading')
   entry.pending = false
   entry.cliAt = Date.now()
   const frame = await readScreenFromCli(terminalId, null, entry, isUrgentRead(entry, opts))
@@ -3940,13 +3898,13 @@ async function doRefreshScreen(orca, terminalId, entry, hostHint, opts) {
   if (frame.ok && frame.text.trim()) {
     entry.cliFails = 0
     const source = frame.source && frame.source !== 'host-stream' ? frame.source : 'screen'
-    setScreen(orca, terminalId, entry, frame.text, source)
+    setScreen(orca, key, entry, frame.text, source)
     return
   }
   if (frame.missing) cliDownUntil = Date.now() + CLI_DOWN_BACKOFF_MS
   entry.cliFails += 1
   entry.cliRetryAt = Date.now() + Math.min(60000, 4000 * 2 ** Math.min(entry.cliFails, 4))
-  if (!hasRenderedFrame(entry)) setScreen(orca, terminalId, entry, streamText, 'host-stream')
+  if (!hasRenderedFrame(entry)) setScreen(orca, key, entry, streamText, 'host-stream')
 }
 
 function hasRenderedFrame(entry) {
@@ -3955,11 +3913,12 @@ function hasRenderedFrame(entry) {
 }
 
 async function refreshScreenViaCli(orca, terminalId, entry, environment, opts, hostError) {
+  const key = opts.screenKey || surfaceKey({ terminalId, hostId: hostHintFromEnv(environment) || 'local' })
   const now = Date.now()
   if (!opts.force && entry.text != null && entry.source !== 'loading' && now < entry.nextAt) return
   if (now < cliDownUntil && !opts.force) {
     if (entry.text == null || entry.source === 'loading') {
-      setScreen(orca, terminalId, entry, unreadableNote(terminalId, hostError, 'orca CLI not found'), 'empty')
+      setScreen(orca, key, entry, unreadableNote(terminalId, hostError, 'orca CLI not found'), 'empty')
     }
     return
   }
@@ -3967,7 +3926,7 @@ async function refreshScreenViaCli(orca, terminalId, entry, environment, opts, h
     const where = environment
       ? ` on ${hostLabels.get(`runtime:${environment}`) || environment}`
       : ''
-    setScreen(orca, terminalId, entry, `… reading terminal${where}`, 'loading')
+    setScreen(orca, key, entry, `… reading terminal${where}`, 'loading')
   }
   const frame = await readScreenFromCli(terminalId, environment, entry, isUrgentRead(entry, opts))
   if (frame.ok) {
@@ -3988,7 +3947,7 @@ async function refreshScreenViaCli(orca, terminalId, entry, environment, opts, h
         }
       }
     }
-    const changed = setScreen(orca, terminalId, entry, text, source)
+    const changed = setScreen(orca, key, entry, text, source)
     entry.fails = 0
     entry.unchanged = changed ? 0 : entry.unchanged + 1
     if (changed) entry.changedAt = Date.now()
@@ -4005,28 +3964,29 @@ async function refreshScreenViaCli(orca, terminalId, entry, environment, opts, h
     (entry.text == null || entry.source === 'empty' || entry.source === 'loading')
   ) {
     const sessionId = await lookupSessionIdForTerminal(terminalId, environment, opts)
-    if (sessionId && !transcriptMiss.has(String(sessionId))) {
-      const chatKey = `chat:${sessionId}`
+    const chatTarget = { terminalId, sessionId, chatId: sessionId, hostId: hostHintFromEnv(environment) }
+    const chatKey = screenKeyOf(chatTarget)
+    if (sessionId && !transcriptMiss.has(chatKey)) {
       const chatEntry = screenEntry(chatKey)
       chatEntry.aliases = screenAliasesFor(
-        { terminalId, sessionId, hostId: hostHintFromEnv(environment) },
+        chatTarget,
         chatKey
       )
       await refreshChatScreen(
         orca,
         chatKey,
         chatEntry,
-        { terminalId, sessionId, chatId: sessionId, hostId: hostHintFromEnv(environment) },
+        chatTarget,
         { ...opts, force: true, fromTerminal: true }
       )
       if (chatEntry.text != null && chatEntry.source !== 'loading' && chatEntry.source !== 'empty') {
-        setScreen(orca, terminalId, entry, chatEntry.text, chatEntry.source, chatEntry.state)
+        setScreen(orca, key, entry, chatEntry.text, chatEntry.source, chatEntry.state)
         return
       }
     }
   }
   if (entry.text == null || entry.source === 'empty' || entry.source === 'loading') {
-    setScreen(orca, terminalId, entry, unreadableNote(terminalId, hostError, frame.error), 'empty')
+    setScreen(orca, key, entry, unreadableNote(terminalId, hostError, frame.error), 'empty')
   }
 }
 
@@ -4084,9 +4044,10 @@ async function readScreenFromCli(terminalId, environment, entry, urgent = false)
 /** One fresh read, for callers that need the text itself (copy context). */
 async function readTerminalScreen(orca, terminalId, hostHint) {
   const preferCli = (await getSetting(orca, 'preferScreenCli')) !== false
-  const entry = screenEntry(terminalId)
+  const target = resolveScreenTarget({ terminalId, hostId: hostHint || 'local' })
+  const entry = screenEntry(screenKeyOf(target))
   entry.wantedAt = Date.now()
-  await refreshScreen(orca, { terminalId, hostId: hostHint }, { preferCli, force: true })
+  await refreshScreen(orca, target, { preferCli, force: true })
   return { text: entry.text || '', source: entry.source || 'empty' }
 }
 
@@ -4337,10 +4298,10 @@ async function refreshChatScreen(orca, key, entry, target, opts) {
     { environment, timeoutMs: environment ? 20000 : 10000, lane: screenCliLane, urgent }
   )
   if (!result.ok) {
-    // Pi never has a transcript. A finished remote Claude often has none either.
-    // The live terminal is what Orca can still show.
+    // Some sessions have no transcript on their host. Their live terminal
+    // remains readable through that same host.
     if (!opts.fromTerminal && target.terminalId && isNoTranscriptError(result.error)) {
-      transcriptMiss.add(String(chatId))
+      transcriptMiss.add(screenKeyOf({ ...target, chatId }))
       await paintTerminalInstead(orca, key, entry, target, opts)
       return
     }
@@ -4644,7 +4605,7 @@ async function sendToChat(orca, target, text) {
     '--type',
     'question',
     '--subject',
-    'OmniView',
+    'AgentView',
     `--body=${text}`,
     '--json'
   ]

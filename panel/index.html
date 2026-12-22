@@ -3,23 +3,22 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>OmniView</title>
+    <title>AgentView</title>
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
     <div id="app">
       <header class="topbar">
         <div class="brand">
-          <span class="brand-mark">OmniView</span>
-          <span class="brand-tag">#omniview</span>
-          <span id="plugin-version" class="brand-version" title="OmniView plugin v1.5.6">v1.5.6</span>
+          <span class="brand-mark">AgentView</span>
+          <span id="plugin-version" class="brand-version" title="AgentView plugin v1.7.0">v1.7.0</span>
         </div>
         <div class="toolbar">
-          <div class="seg" title="Grow one pane at a time">
+          <div class="seg" title="Panes">
             <button id="add-pane" type="button" title="Add pane">+</button>
-            <button id="remove-pane" type="button" title="Remove selected / last pane">−</button>
+            <button id="remove-pane" type="button" title="Remove pane">−</button>
           </div>
-          <div class="seg" title="Snap to a fixed grid (optional)">
+          <div class="seg" title="Grid">
             <button type="button" data-grid="1x1">1</button>
             <button type="button" data-grid="2x2">2×2</button>
             <button type="button" data-grid="3x3">3×3</button>
@@ -28,13 +27,13 @@
           <button id="color-selected" class="btn" type="button" title="Color all selected panes">
             Color selected
           </button>
-          <div class="seg zoom-seg" title="Scale pane text and chrome (handy for 3×3 / 4×4)">
-            <button id="zoom-out" type="button" title="Smaller layout + text">A−</button>
-            <button id="zoom-reset" type="button" title="Reset layout + text size">A</button>
-            <button id="zoom-in" type="button" title="Larger layout + text">A+</button>
+          <div class="seg zoom-seg" title="Text size">
+            <button id="zoom-out" type="button" title="Smaller text">A−</button>
+            <button id="zoom-reset" type="button" title="Reset text size">A</button>
+            <button id="zoom-in" type="button" title="Larger text">A+</button>
           </div>
           <button id="refresh" class="btn" type="button">Refresh fleet</button>
-          <label class="live-label" title="Keep asking each computer for its agents, bots, and terminals">
+          <label class="live-label" title="Refresh automatically">
             <input id="live-toggle" type="checkbox" checked />
             Auto-refresh
           </label>
@@ -42,8 +41,9 @@
         <div id="status" class="status-pill">Loading…</div>
       </header>
       <div class="session-bar">
-        <div id="session-tabs" class="session-tabs" aria-label="OmniView sessions"></div>
+        <div id="session-tabs" class="session-tabs" aria-label="AgentView sessions"></div>
         <div class="session-actions">
+          <button id="session-jira" class="btn" type="button">Jira</button>
           <button id="session-new" class="btn" type="button" title="New empty session">New</button>
           <button id="session-dup" class="btn" type="button" title="Duplicate active session">
             Duplicate
@@ -64,13 +64,9 @@
               id="filter"
               class="field"
               type="search"
-              placeholder="Search name, workspace, or computer"
+              placeholder="Search sessions"
               autocomplete="off"
             />
-            <p class="legend">
-              Agents are harnesses. Bots includes groups. Terminals are shells.
-              Here is this computer. Paired is another Orca server.
-            </p>
             <div class="seg filters">
               <button type="button" data-kind-filter="all" class="active" title="Agents, bots, groups, and terminals">All</button>
               <button type="button" data-kind-filter="agent" title="Coding harnesses such as Claude or Codex">Agents</button>
@@ -86,13 +82,8 @@
           <div id="rail-list" class="rail-list"></div>
         </aside>
         <section class="stage">
-          <div id="grid" class="grid" aria-label="OmniView panes"></div>
-          <p class="hint">
-            An empty pane can start a terminal or an agent in a workspace you already have.
-            Nickname the title freely — the muted line under it always shows
-            <em>agent · workspace</em> · bot groups sit with Bots · ❯ sends
-            into the live session, chat, or group · ↗ shows it in Orca only when it is already open · right-click Wake to reopen an asleep session
-          </p>
+          <div id="ticket-context" class="ticket-context hidden"></div>
+          <div id="grid" class="grid" aria-label="AgentView panes"></div>
         </section>
       </div>
     </div>
@@ -119,10 +110,10 @@
       <div class="modal-card create-card">
         <h3 id="create-modal-title">New terminal</h3>
         <p id="create-modal-body" class="modal-body"></p>
-        <label class="modal-field-wrap">
-          <span class="modal-label">Workspace</span>
-          <select id="create-workspace" class="field"></select>
-        </label>
+        <input id="create-workspace" type="hidden" />
+        <input id="create-location-search" class="field" type="search" placeholder="Search projects, branches, paths or hosts" aria-label="Search locations" />
+        <div id="create-location-list" class="location-list" aria-label="Workspace locations"></div>
+        <div id="create-location-selected" class="location-selected" aria-live="polite"></div>
         <label id="create-agent-wrap" class="modal-field-wrap hidden">
           <span class="modal-label">Harness</span>
           <select id="create-agent" class="field"></select>
@@ -144,6 +135,53 @@
     </div>
 
     <script src="./agent-icons.js"></script>
+    <script src="./agent-identities.js"></script>
+    <script src="./surface-routing.js"></script>
+    <div id="jira-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="jira-title">
+      <div class="modal-card jira-card">
+        <h3 id="jira-title">Jira</h3>
+        <details id="jira-config"><summary>Connection</summary>
+          <label class="modal-field-wrap">Transport<select id="jira-transport" class="field"><option value="mcp">MCP</option><option value="rest">REST</option></select></label>
+          <label class="modal-field-wrap">Endpoint<input id="jira-url" class="field" type="url" placeholder="https://jira.example.com/mcp" /></label>
+          <label class="modal-field-wrap">Jira browse URL (optional)<input id="jira-browseUrl" class="field" type="url" /></label>
+          <label class="modal-field-wrap">Authentication<select id="jira-auth" class="field"><option value="oauth">Browser sign-in (MCP)</option><option value="token">Token</option></select></label>
+          <label class="modal-field-wrap">Token<input id="jira-token" class="field" type="password" autocomplete="off" /></label>
+          <label class="modal-field-wrap">Email (REST Cloud only)<input id="jira-email" class="field" type="email" /></label>
+          <details><summary>Advanced</summary>
+            <label class="modal-field-wrap">REST API<select id="jira-apiVersion" class="field"><option value="3">Cloud (v3)</option><option value="2">Server / Data Center (v2)</option></select></label>
+            <label class="modal-field-wrap">MCP search tool<input id="jira-searchTool" class="field" value="jira_search" /></label>
+            <label class="modal-field-wrap">MCP issue tool<input id="jira-issueTool" class="field" value="jira_get_issue" /></label>
+          </details>
+          <button id="jira-connect" class="btn" type="button">Connect</button>
+        </details>
+        <button id="jira-auth-open" class="btn primary hidden" type="button">Sign in with browser</button>
+        <div id="jira-connected" class="hidden">
+          <div class="jira-saved-bar"><select id="jira-saved-view" class="field" aria-label="Saved Jira view"><option value="">Custom view</option><option value="builtin-active">My active sprint</option><option value="builtin-backlog">Unassigned backlog</option></select><input id="jira-view-name" class="field hidden" placeholder="View name" aria-label="View name" maxlength="60" /><button id="jira-save-view" class="btn" type="button">Save view</button><button id="jira-delete-view" class="btn ghost" type="button">Delete view</button></div>
+          <div class="jira-filters">
+            <div><span class="modal-label">Project / space</span><div id="jira-project-filter"></div></div>
+            <label class="modal-field-wrap">View<select id="jira-view-filter" class="field"><option value="assigned">Assigned to me</option><option value="all">All tickets</option><option value="backlog">To do / backlog</option><option value="unassigned">Unassigned</option></select></label>
+            <div><span class="modal-label">Status</span><div id="jira-status-filter"></div></div>
+            <div><span class="modal-label">Sprint</span><div id="jira-sprint-filter"></div></div>
+          </div>
+          <div class="jira-sprint-entry"><input id="jira-sprint-value" class="field" placeholder="Sprint name or ID" aria-label="Sprint name or ID" maxlength="200"><button id="jira-add-sprint" class="btn" type="button">Add sprint</button><button id="jira-load-sprints" class="btn ghost" type="button">Find sprints</button></div>
+          <details class="jira-advanced"><summary>Advanced</summary>
+            <label><input id="jira-custom-jql" type="checkbox" /> Custom JQL</label>
+            <input id="jira-jql" class="field" aria-label="JQL" value="assignee = currentUser() ORDER BY updated DESC" disabled />
+          </details>
+          <button id="jira-refresh" class="btn" type="button">Search</button>
+          <button id="jira-disconnect" class="btn ghost" type="button">Disconnect</button>
+        </div>
+        <p id="jira-error" class="create-error" role="alert"></p>
+        <div class="jira-results-bar"><span id="jira-result-count" aria-live="polite"></span><span id="jira-search-busy" class="hidden">Refreshing…</span><details id="jira-columns"><summary>Columns</summary><div id="jira-column-options"></div></details></div>
+        <div id="jira-list" class="jira-list"></div>
+        <div class="modal-actions"><button id="jira-import-selected" class="btn primary" type="button" disabled>Import selected</button><button id="jira-clear-selected" class="btn ghost" type="button">Clear selection</button><button id="jira-next" class="btn" type="button" disabled>Load more</button><button id="jira-close" class="btn" type="button">Close</button></div>
+      </div>
+    </div>
+    <script src="./jira-filters.js"></script>
+    <script src="./multi-filter.js"></script>
+    <script src="./jira-table-model.js"></script>
+    <script src="./jira.js"></script>
+    <script src="./workspace-picker.js"></script>
     <script src="./app.js"></script>
   </body>
 </html>

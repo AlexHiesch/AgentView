@@ -1,0 +1,34 @@
+{
+  "issues": [
+    {
+      "key": "UX-1",
+      "fields": {
+        "summary": "Example task",
+        "status": {
+          "name": "In Review",
+          "statusCategory": {
+            "key": "indeterminate"
+          }
+        },
+        "assignee": {
+          "displayName": "Example User"
+        },
+        "priority": {
+          "name": "High"
+        },
+        "project": {
+          "key": "UX",
+          "name": "UX Project"
+        },
+        "customfield_10020": [
+          {
+            "id": 42,
+            "name": "Sprint 42",
+            "state": "active"
+          }
+        ]
+      }
+    }
+  ],
+  "total": 1
+}
