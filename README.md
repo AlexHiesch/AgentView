@@ -10,6 +10,13 @@ Orca’s native splits stay inside one worktree. AgentView mosaics up to **16** 
 
 ## Install
 
+### From the community marketplace
+
+AgentView is listed in the [Orca community catalog](https://github.com/stablyai/orca-community-plugins).
+In Orca → **Settings → Plugins**, add the marketplace
+`https://github.com/stablyai/orca-community-plugins.git` (ref `main`) if it is
+not there yet, then install **AgentView** (`alexhiesch.agentview`).
+
 ### From URL (GitHub)
 
 In Orca → **Settings → Plugins → Install from URL**:
