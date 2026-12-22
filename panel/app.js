@@ -1,15 +1,18 @@
 'use strict'
 
+const { surfaceHost, surfaceKey, surfaceAliases, findSurface } = window.ViewSurfaceRouting
+const { normalizeAgentId, agentIconKey } = window.AgentViewAgents
+
 /**
- * OmniView panel — keeps the DOM stable while screens poll so compose never loses focus.
+ * AgentView panel — keeps the DOM stable while screens poll so compose never loses focus.
  * Full harness TUIs (slash commands, handoff menus) live in Orca; we open/focus there.
  */
 
 /** @typedef {{ id: string, title: string, borderColor: string, binding: object | null }} Pane */
 
-const COMPOSE_HISTORY_KEY = 'deck.composeHistory'
-const COMPOSE_UNSENT_KEY = 'deck.composeUnsent'
-const CREATE_PREFS_KEY = 'deck.createPrefs'
+const COMPOSE_HISTORY_KEY = 'agentview.composeHistory'
+const COMPOSE_UNSENT_KEY = 'agentview.composeUnsent'
+const CREATE_PREFS_KEY = 'agentview.createPrefs'
 const SCREEN_CACHE_MAX = 64
 
 function loadLocal(key, fallback) {
@@ -133,11 +136,12 @@ async function boot() {
 
   wireChrome()
   try {
-    const snapshot = await request('deck.getState')
+    const snapshot = await request('agentview.getState')
     applySnapshot(snapshot)
     render(true)
     startPolling()
     startFleetSync()
+    initJira()
   } catch (error) {
     state.error = formatError(error)
     render(true)
@@ -147,7 +151,7 @@ async function boot() {
 
   if (orca.plugin?.on) {
     unsubs.push(
-      orca.plugin.on('deck.catalog', (payload) => {
+      orca.plugin.on('agentview.catalog', (payload) => {
         const before = layoutSignature(state.layout)
         state.catalog = payload.catalog || []
         state.meta = payload.meta || state.meta
@@ -170,15 +174,17 @@ async function boot() {
       })
     )
     unsubs.push(
-      orca.plugin.on('deck.screens', (payload) => {
+      orca.plugin.on('agentview.screens', (payload) => {
         ingestScreens(payload?.screens)
       })
     )
     unsubs.push(
-      orca.plugin.on('deck.attention', (payload) => {
+      orca.plugin.on('agentview.attention', (payload) => {
         if (!payload?.paneKey) return
         state.attention[payload.paneKey] = payload
-        if (payload.terminalId) state.attention[`term:${payload.terminalId}`] = payload
+        if (payload.terminalId) {
+          state.attention[surfaceKey({ terminalId: payload.terminalId, hostId: payload.hostId || 'local' })] = payload
+        }
         patchPaneChrome()
         updateStatus()
       })
@@ -209,7 +215,7 @@ function wireChrome() {
   document.getElementById('add-pane')?.addEventListener('click', async () => {
     try {
       await flushPersist()
-      const result = await request('deck.addPane')
+      const result = await request('agentview.addPane')
       applySessionResult(result)
       state.dirty = false
       render(true)
@@ -226,7 +232,7 @@ function wireChrome() {
       state.layout?.panes[state.layout.panes.length - 1]?.id
     try {
       await flushPersist()
-      const result = await request('deck.removePane', { id })
+      const result = await request('agentview.removePane', { id })
       applySessionResult(result)
       state.dirty = false
       state.selectedPaneIds.delete(id)
@@ -326,7 +332,7 @@ function wireSessionChrome() {
         okLabel: 'Create'
       })
       if (name == null) return
-      const result = await request('deck.createSession', {
+      const result = await request('agentview.createSession', {
         name: name.trim() || undefined
       })
       applySessionResult(result)
@@ -339,7 +345,7 @@ function wireSessionChrome() {
 
   document.getElementById('session-dup')?.addEventListener('click', () => {
     void runSessionOp(async () => {
-      const result = await request('deck.duplicateSession', {
+      const result = await request('agentview.duplicateSession', {
         id: activeSessionId()
       })
       applySessionResult(result)
@@ -362,7 +368,7 @@ function wireSessionChrome() {
       if (name == null) return
       const trimmed = name.trim()
       if (!trimmed || trimmed === current) return
-      const result = await request('deck.renameSession', {
+      const result = await request('agentview.renameSession', {
         id: activeSessionId(),
         name: trimmed
       })
@@ -388,7 +394,7 @@ function wireSessionChrome() {
         okLabel: 'Delete'
       })
       if (!ok) return
-      const result = await request('deck.deleteSession', { id })
+      const result = await request('agentview.deleteSession', { id })
       applySessionResult(result)
       state.dirty = false
       state.selectedPaneIds.clear()
@@ -523,7 +529,7 @@ function closeSessionModal(value) {
   waiter?.resolve(value)
 }
 
-let createState = { paneId: null, kind: 'terminal', workspaces: [], agents: [], busy: false }
+let createState = { paneId: null, kind: 'terminal', workspaces: [], agents: [], busy: false, locationKey: '', requestId: 0 }
 
 function wireCreateModal() {
   el.createCancel?.addEventListener('click', () => closeCreateModal())
@@ -531,7 +537,18 @@ function wireCreateModal() {
   el.createModal?.addEventListener('click', (event) => {
     if (event.target === el.createModal) closeCreateModal()
   })
-  el.createWorkspace?.addEventListener('change', () => void loadCreateAgents())
+  document.getElementById('create-location-search')?.addEventListener('input',renderCreateLocations)
+  document.getElementById('create-location-list')?.addEventListener('click',event => {
+    const button = event.target.closest('[data-location]')
+    if (button && !createState.busy) selectCreateLocation(button.dataset.location)
+  })
+  document.getElementById('create-location-list')?.addEventListener('keydown',event => {
+    if (!['ArrowDown','ArrowUp'].includes(event.key)) return
+    const buttons = [...event.currentTarget.querySelectorAll('button[data-location]')].filter(b => b.getClientRects().length)
+    const index = buttons.indexOf(document.activeElement)
+    event.preventDefault(); buttons[Math.max(0,Math.min(buttons.length-1,index+(event.key === 'ArrowDown' ? 1 : -1)))]?.focus()
+  })
+  el.createAgent?.addEventListener('change',renderCreateConfirmation)
   el.createPrompt?.addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
       event.preventDefault()
@@ -561,47 +578,63 @@ function setCreateBusy(busy) {
   for (const node of [el.createOk, el.createCancel, el.createWorkspace, el.createAgent, el.createTitleInput, el.createPrompt]) {
     if (node) node.disabled = busy
   }
+  renderCreateLocations()
+  const search = document.getElementById('create-location-search'); if (search) search.disabled = busy
   if (el.createOk) el.createOk.textContent = busy ? 'Working…' : createState.kind === 'agent' ? 'Start agent' : 'Create terminal'
 }
 
-function workspaceOptionLabel(workspace) {
-  return [workspace.name, workspace.branch, workspace.hostKind && workspace.hostKind !== 'local' ? workspace.hostLabel : null]
-    .filter(Boolean)
-    .join(' · ')
+function renderCreateConfirmation() {
+  const workspace = createState.workspaces.find(w => window.AgentViewWorkspacePicker.key(w) === createState.locationKey)
+  const node = document.getElementById('create-location-selected')
+  if (!node) return
+  const agent = createState.agents.find(a => a.id === el.createAgent?.value)
+  node.textContent = workspace ? (createState.kind === 'agent' ? 'Start ' + (agent?.name || 'agent') : 'Create terminal') + ' in ' + window.AgentViewWorkspacePicker.label(workspace) : 'Choose a location'
 }
-
+function selectCreateLocation(key, load = true) {
+  const workspace = createState.workspaces.find(w => window.AgentViewWorkspacePicker.key(w) === key)
+  if (!workspace) return
+  createState.locationKey = key
+  el.createWorkspace.value = workspace.id
+  renderCreateLocations(); renderCreateConfirmation()
+  if (load && createState.kind === 'agent') void loadCreateAgents()
+}
+function renderCreateLocations() {
+  const container = document.getElementById('create-location-list')
+  if (!container) return
+  const picker = window.AgentViewWorkspacePicker, query = document.getElementById('create-location-search')?.value || ''
+  const expanded = new Set([...container.querySelectorAll('details[open][data-group]')].map(d => d.dataset.group))
+  const prefs = loadLocal(CREATE_PREFS_KEY,{})
+  const button = w => '<button type="button" class="location-option ' + (picker.key(w) === createState.locationKey ? 'active' : '') + '" data-location="' + escapeAttr(picker.key(w)) + '" title="' + escapeAttr(w.path || picker.label(w)) + '"' + (createState.busy ? ' disabled' : '') + '><span>' + escapeHtml(w.branch || w.name) + '</span><small>' + escapeHtml(w.name !== w.branch ? w.name : w.path || '') + '</small></button>'
+  let html = ''
+  if (!query) {
+    const recent = (prefs.recentLocations || []).map(r => createState.workspaces.find(w => picker.key(w) === picker.key(r))).filter(Boolean).slice(0,4)
+    if (recent.length) html += '<div class="location-recents"><strong>Recent</strong>' + recent.map(w => '<div><small>' + escapeHtml(picker.label(w)) + '</small>' + button(w) + '</div>').join('') + '</div>'
+  }
+  for (const h of picker.groups(createState.workspaces,query)) {
+    html += '<div class="location-host"><strong>' + escapeHtml(h.name) + '</strong>'
+    for (const p of h.projects) {
+      const groupKey = JSON.stringify([h.id,p.name]), selected = p.items.some(w => picker.key(w) === createState.locationKey)
+      html += '<details data-group="' + escapeAttr(groupKey) + '"' + (query || selected || expanded.has(groupKey) ? ' open' : '') + '><summary>' + escapeHtml(p.name) + '<small>' + p.items.length + '</small></summary>' + p.items.map(button).join('') + '</details>'
+    }
+    html += '</div>'
+  }
+  container.innerHTML = html || '<p class="hint">No matching locations</p>'
+}
 function fillWorkspaceSelect(workspaces) {
-  const prefs = loadLocal(CREATE_PREFS_KEY, {})
-  const neighbor = [...(state.layout?.panes || [])]
-    .reverse()
-    .find((pane) => pane.binding?.workspaceId)?.binding.workspaceId
-  const preferred =
-    prefs.workspaceId && workspaces.some((workspace) => workspace.id === prefs.workspaceId)
-      ? prefs.workspaceId
-      : neighbor && workspaces.some((workspace) => workspace.id === neighbor)
-        ? neighbor
-        : (workspaces.find((workspace) => workspace.hostKind === 'local') || workspaces[0])?.id
-  if (!el.createWorkspace) return
-  el.createWorkspace.innerHTML = workspaces.length
-    ? workspaces
-        .map(
-          (workspace) =>
-            `<option value="${escapeAttr(workspace.id)}">${escapeHtml(workspaceOptionLabel(workspace))}</option>`
-        )
-        .join('')
-    : '<option value="">No workspaces</option>'
-  if (preferred) el.createWorkspace.value = preferred
+  const picker = window.AgentViewWorkspacePicker
+  selectCreateLocation(picker.preferred(workspaces,state.layout?.panes,loadLocal(CREATE_PREFS_KEY,{})),false)
 }
 
 async function openCreateModal(paneId, kind) {
   if (!el.createModal || createState.busy) return
-  createState = { paneId, kind, workspaces: [], agents: [], busy: false }
+  createState = { paneId, kind, workspaces: [], agents: [], busy: false, locationKey: '', requestId: createState.requestId + 1 }
+  document.getElementById('create-location-search').value = ''
+  document.getElementById('create-location-list').replaceChildren()
+  renderCreateConfirmation()
   if (el.createTitle) el.createTitle.textContent = kind === 'agent' ? 'New agent' : 'New terminal'
   if (el.createBody) {
-    el.createBody.textContent =
-      kind === 'agent'
-        ? 'Starts a harness in a workspace you already have, then binds this pane to the chat or terminal Orca opens.'
-        : 'Opens a terminal in a workspace you already have and binds it to this pane.'
+    el.createBody.textContent = ''
+    el.createBody.classList.add('hidden')
   }
   el.createAgentWrap?.classList.toggle('hidden', kind !== 'agent')
   el.createPromptWrap?.classList.toggle('hidden', kind !== 'agent')
@@ -613,7 +646,7 @@ async function openCreateModal(paneId, kind) {
   el.createModal.classList.remove('hidden')
   setCreateBusy(true)
   try {
-    const result = await request('deck.creationOptions', {})
+    const result = await request('agentview.creationOptions', {})
     createState.workspaces = result?.workspaces || []
     fillWorkspaceSelect(createState.workspaces)
     if (!createState.workspaces.length) {
@@ -634,7 +667,10 @@ async function loadCreateAgents() {
   if (!workspaceId) return
   setCreateBusy(true)
   try {
-    const result = await request('deck.creationOptions', { workspaceId })
+    const requestId = ++createState.requestId
+    const workspace = createState.workspaces.find(w => window.AgentViewWorkspacePicker.key(w) === createState.locationKey)
+    const result = await request('agentview.creationOptions', { workspaceId, hostId: workspace?.hostId || 'local' })
+    if (requestId !== createState.requestId) return
     createState.agents = result?.agents || []
     const prefs = loadLocal(CREATE_PREFS_KEY, {})
     const preferred =
@@ -652,6 +688,7 @@ async function loadCreateAgents() {
           .join('')
       : '<option value="">No harnesses reported</option>'
     if (preferred) el.createAgent.value = preferred
+    renderCreateConfirmation()
     showCreateError(
       !createState.agents.length && result?.agentsError ? result.agentsError : ''
     )
@@ -680,11 +717,12 @@ async function submitCreateModal() {
   try {
     await flushPersist()
     const result = await request(
-      'deck.createInPane',
+      'agentview.createInPane',
       {
         paneId: createState.paneId,
         kind,
         workspaceId,
+        hostId: createState.workspaces.find(w => window.AgentViewWorkspacePicker.key(w) === createState.locationKey)?.hostId || 'local',
         ...(agent ? { agent } : {}),
         ...(kind === 'agent' && el.createPrompt?.value ? { prompt: el.createPrompt.value } : {}),
         ...(kind === 'terminal' && el.createTitleInput?.value ? { title: el.createTitleInput.value } : {})
@@ -692,6 +730,9 @@ async function submitCreateModal() {
       70000
     )
     const prefs = loadLocal(CREATE_PREFS_KEY, {})
+    const location = createState.workspaces.find(w => window.AgentViewWorkspacePicker.key(w) === createState.locationKey)
+    prefs.hostId = location?.hostId || 'local'
+    prefs.recentLocations = [{id:workspaceId,hostId:prefs.hostId},...(prefs.recentLocations || []).filter(r => window.AgentViewWorkspacePicker.key(r) !== createState.locationKey)].slice(0,8)
     prefs.workspaceId = workspaceId
     if (agent) prefs.agent = agent
     saveLocal(CREATE_PREFS_KEY, prefs)
@@ -743,7 +784,7 @@ function setPluginVersion(version) {
   const v = String(version || fallback || '').trim()
   if (!v || v === '…' || v === '...') return
   versionEl.textContent = v.startsWith('v') ? v : `v${v}`
-  versionEl.title = `OmniView plugin ${versionEl.textContent}`
+  versionEl.title = `AgentView plugin ${versionEl.textContent}`
 }
 
 function rememberActiveLayout() {
@@ -759,34 +800,22 @@ function cloneLayout(layout) {
 /** What a pane reads: a terminal, a chat, a bot, or a bot group. Matches the worker's key. */
 function screenKey(binding) {
   if (!binding) return null
-  // Prefer the enriched target so a late sessionId remounts the pane onto the transcript key.
-  const target = screenTarget(binding)
-  if (target.groupId) return `group:${target.botOn || 'local'}:${target.groupId}`
-  if (target.chatId) return `chat:${target.chatId}`
-  if (target.sessionId) return `chat:${target.sessionId}`
-  if (target.terminalId) return String(target.terminalId)
-  if (binding.kind === 'bot' && target.botAddress) {
-    return `bot:${target.botOn || 'local'}:${target.botAddress}`
-  }
-  return null
+  return surfaceKey(screenTarget(binding))
 }
 
 function screenTarget(binding) {
+  const row = findSurface(binding, state.catalog)
+  binding = row ? {
+    ...binding, hostId: surfaceHost(row), botOn: row.botOn || null,
+    sessionId: row.sessionId || (binding.terminalId ? null : binding.sessionId)
+  } : binding
   let sessionId = binding.sessionId || undefined
   let chatId = binding.chatId || undefined
   // Catalog may learn the session id after the pane was bound to a bare terminal.
   if (!sessionId && !chatId && binding.terminalId) {
-    const row = state.catalog.find((c) => c.terminalId === binding.terminalId && c.sessionId)
     if (row?.sessionId) sessionId = row.sessionId
   }
   if (!chatId && binding.kind === 'bot' && binding.botAddress) {
-    const row = state.catalog.find(
-      (c) =>
-        c.kind === 'bot' &&
-        c.botAddress === binding.botAddress &&
-        (c.botOn || null) === (binding.botOn || null) &&
-        c.chatId
-    )
     if (row?.chatId) chatId = row.chatId
   }
   const target = {}
@@ -804,26 +833,12 @@ function screenTarget(binding) {
   return target
 }
 
-/** Harnesses whose transcripts `agent read` can parse. Pi and the rest stay on the terminal. */
-const TRANSCRIPT_AGENTS = new Set([
-  'claude',
-  'openclaude',
-  'codex',
-  'copilot',
-  'grok',
-  'omp',
-  'opencode',
-  'opencode2',
-  'zcode'
-])
-
 /** A conversation rather than a terminal: chat agent, transcript-backed session, or bot. */
 function isChatBinding(binding) {
   if (!binding) return false
   if (binding.kind === 'group' && binding.groupId) return true
   if (binding.kind === 'bot' && binding.botAddress) return true
   if (binding.chatId && !binding.terminalId) return true
-  if (binding.terminalId && binding.agent && !TRANSCRIPT_AGENTS.has(binding.agent)) return false
   const target = screenTarget(binding)
   return Boolean(target.chatId || target.sessionId)
 }
@@ -880,12 +895,12 @@ function autoDensityFactor() {
 function applyTextZoom() {
   const zoom = (clampZoom(state.textZoom) / 100) * autoDensityFactor()
   const root = document.documentElement
-  root.style.setProperty('--deck-zoom', String(zoom))
+  root.style.setProperty('--view-zoom', String(zoom))
   // Keep spacing tokens in sync for any inline consumers / future chrome.
-  root.style.setProperty('--deck-gap', `calc(8px * ${zoom})`)
-  root.style.setProperty('--deck-pad', `calc(8px * ${zoom})`)
-  root.style.setProperty('--deck-pad-sm', `calc(5px * ${zoom})`)
-  root.style.setProperty('--deck-pad-xs', `calc(4px * ${zoom})`)
+  root.style.setProperty('--view-gap', `calc(8px * ${zoom})`)
+  root.style.setProperty('--view-pad', `calc(8px * ${zoom})`)
+  root.style.setProperty('--view-pad-sm', `calc(5px * ${zoom})`)
+  root.style.setProperty('--view-pad-xs', `calc(4px * ${zoom})`)
   document.body.classList.toggle('dense', (state.layout?.panes?.length || 0) >= 9)
   const reset = document.getElementById('zoom-reset')
   if (reset) {
@@ -895,7 +910,7 @@ function applyTextZoom() {
 
 async function persistUiPrefs() {
   try {
-    await request('deck.setUi', { textZoom: state.textZoom })
+    await request('agentview.setUi', { textZoom: state.textZoom })
   } catch {
     /* non-fatal */
   }
@@ -921,6 +936,7 @@ function render(remountGrid) {
 }
 
 function renderSessions() {
+  renderTicketContext()
   if (!el.sessionTabs) return
   const sessions = state.store?.sessions || state.layout?.sessions || []
   const active = state.store?.activeSessionId || state.layout?.activeSessionId
@@ -936,7 +952,7 @@ function renderSessions() {
         s.id === active ? 'active' : ''
       } ${s.hasBindings ? '' : 'empty'}" data-session-id="${escapeAttr(s.id)}" title="${escapeAttr(
         `${s.name} · ${s.paneCount || s.panes?.length || 0} panes${bound}${stale}`
-      )}">${escapeHtml(s.name)}${
+      )}"><span class="session-tab-name">${escapeHtml(s.name)}</span>${ticketBadge(s.ticket)}${
         s.staleCount ? `<span class="stale-dot" title="${s.staleCount} stale panes"></span>` : ''
       }</button>`
     })
@@ -962,7 +978,7 @@ function renderSessions() {
           void refreshScreens()
         }
         const before = layoutSignature(state.layout)
-        const result = await request('deck.switchSession', { id })
+        const result = await request('agentview.switchSession', { id })
         applySessionResult(result)
         state.dirty = false
         state.selectedPaneIds.clear()
@@ -1024,26 +1040,8 @@ function renderRail() {
 
   let html
   if (groups.size === 0) {
-    const hints = []
-    if (state.hostFilter === 'remote') {
-      hints.push(
-        'No surfaces on a paired server. OmniView asks each server from <code>orca host list</code> for its terminals, chats and bots; the line above shows which ones answered.'
-      )
-    }
-    if (state.kindFilter === 'bot') {
-      hints.push(
-        'No bots or bot groups listed. Bots come from <code>orca bot list</code>. Groups on this computer are read from Orca’s database; groups on a paired server need <code>orca bot group list</code>.'
-      )
-    }
-    if (!hints.length) {
-      hints.push(
-        state.meta?.partial
-          ? 'Scanning paired servers and bots…'
-          : 'No surfaces match. Refresh fleet or clear the filters.'
-      )
-    }
-    for (const warning of (state.meta?.warnings || []).slice(0, 3)) hints.push(escapeHtml(warning))
-    html = `<div class="hint empty-hint">${hints.join('<br/><br/>')}</div>`
+    const message = state.meta?.partial ? 'Scanning…' : 'No matching sessions'
+    html = `<div class="hint empty-hint">${message}</div>`
   } else {
     html = [...groups.entries()]
       .map(
@@ -1069,7 +1067,7 @@ function renderFleetMeta() {
   const m = state.meta
   if (el.fleetMeta) {
     if (!m) {
-      el.fleetMeta.innerHTML = '<p class="legend">Loading what you can drop on a pane…</p>'
+      el.fleetMeta.innerHTML = '<p class="legend">Loading…</p>'
     } else {
       const counts = [
         `<strong>${m.agents || 0}</strong> agents`,
@@ -1077,14 +1075,7 @@ function renderFleetMeta() {
         m.groups ? `<strong>${m.groups}</strong> groups` : '',
         `<strong>${m.terminals || 0}</strong> terminals`
       ].filter(Boolean)
-      el.fleetMeta.innerHTML = `
-        <p class="legend">You can drop these on a pane</p>
-        <p class="legend-counts">${counts.join('<span class="legend-dot">·</span>')}</p>
-        ${
-          m.stale
-            ? '<p class="legend">Showing the previous list while this one refreshes.</p>'
-            : '<p class="legend">Each computer below is how many sessions that Orca returned. Bots are in the counts above, not in those session numbers.</p>'
-        }`
+      el.fleetMeta.innerHTML = `<p class="legend-counts">${counts.join('<span class="legend-dot">·</span>')}</p>`
     }
   }
   if (!el.fleetRoutes) return
@@ -1093,7 +1084,7 @@ function renderFleetMeta() {
   for (const route of cli?.routes || []) {
     const who = route.key === 'local' ? 'This computer' : route.label
     const title = route.ok
-      ? `${who} returned ${route.surfaces} agents, chats, and terminals in ${route.ms} ms. Bots are counted above, not in this number.`
+      ? `${route.surfaces} sessions · ${route.ms} ms`
       : `${who}: ${route.error || 'did not answer'}`
     const body = route.ok ? `${who} · ${route.surfaces} sessions` : `${who} · no answer`
     parts.push(
@@ -1106,7 +1097,7 @@ function renderFleetMeta() {
     )
   } else if (cli?.groups && cli.groups.ok) {
     parts.push(
-      `<span class="route ok" title="Bot groups on this computer and on paired servers. They are also included in the bot count above.">bot groups · ${cli.groups.count || 0}</span>`
+      `<span class="route ok">groups · ${cli.groups.count || 0}</span>`
     )
   } else if (cli?.groups && !cli.groups.ok) {
     parts.push(
@@ -1128,12 +1119,7 @@ function renderFleetMeta() {
       `<span class="route bad" title="${escapeAttr(cli.error || '')}">orca command unavailable</span>`
     )
   } else if (m?.partial || cli?.scanning) {
-    parts.push('<span class="route" title="Still asking a computer for its sessions">scanning…</span>')
-  }
-  if (cli?.callsPerMinute != null) {
-    parts.push(
-      `<span class="route" title="How many orca processes OmniView started in the last minute to read paired servers, chats, bots, and rendered screens. Open terminals on this computer are read without that.">${cli.callsPerMinute} Orca commands in the last minute</span>`
-    )
+    parts.push('<span class="route">scanning…</span>')
   }
   el.fleetRoutes.innerHTML = parts.join('')
 }
@@ -1177,6 +1163,8 @@ function renderSurfaceCard(item) {
 function agentShortName(agent) {
   const raw = String(agent || '').trim()
   if (!raw) return null
+  const canonical = normalizeAgentId(raw)
+  if (canonical) return canonical
   const a = raw.toLowerCase()
   const known = [
     'claude',
@@ -1248,28 +1236,27 @@ function agentGlyph(agent) {
 function agentIconId(agent) {
   const raw = String(agent || '').trim().toLowerCase()
   if (!raw) return null
-  const svgs = window.DECK_AGENT_SVG || {}
-  const pngs = window.DECK_AGENT_PNG || []
+  const svgs = window.VIEW_AGENT_SVG || {}
+  const pngs = window.VIEW_AGENT_PNG || []
   const has = (id) => Boolean(svgs[id]) || pngs.includes(id)
-  const alias = { opencode2: 'opencode', 'claude-agent-teams': 'claude', dsb: 'dsh', gpt: 'codex', openai: 'codex' }
-  if (alias[raw]) return alias[raw]
-  if (has(raw)) return raw
+  const id = agentIconKey(raw)
+  if (id && has(id)) return id
   const short = agentShortName(agent)
-  if (short && alias[short]) return alias[short]
-  return short && has(short) ? short : null
+  const fallback = agentIconKey(short)
+  return fallback && has(fallback) ? fallback : null
 }
 
 function agentIconHtml(agent) {
   const id = agentIconId(agent)
   if (!id) return null
-  const svg = (window.DECK_AGENT_SVG || {})[id]
+  const svg = (window.VIEW_AGENT_SVG || {})[id]
   if (svg) return svg
-  const data = (window.DECK_AGENT_DATA || {})[id]
+  const data = (window.VIEW_AGENT_DATA || {})[id]
   const src = data || `./icons/agents/${escapeAttr(id)}.png`
   return `<img src="${escapeAttr(src)}" alt="" draggable="false" />`
 }
 
-/** The picture a bot's owner gave it. Orca only lets OmniView read it for bots on this computer. */
+/** The picture a bot's owner gave it. Orca only lets AgentView read it for bots on this computer. */
 function botAvatarFor(item) {
   if (!item?.botAddress || isRemoteSurface(item) || item.botOn) return null
   return state.meta?.botAvatars?.[`local:${String(item.botAddress).toLowerCase()}`] || null
@@ -1279,8 +1266,8 @@ function botIconHtml(item) {
   const avatar = botAvatarFor(item)
   const tile = (inner, color) =>
     `<span class="avatar-tile" style="background:${escapeAttr(color || '#b3dbf4')}">${inner}</span>`
-  if (avatar?.kind === 'mascot' && (window.DECK_BOT_MASCOTS || []).includes(avatar.id)) {
-    const data = (window.DECK_BOT_DATA || {})[avatar.id]
+  if (avatar?.kind === 'mascot' && (window.VIEW_BOT_MASCOTS || []).includes(avatar.id)) {
+    const data = (window.VIEW_BOT_DATA || {})[avatar.id]
     const src = data || `./icons/mascots/${escapeAttr(avatar.id)}.webp`
     return tile(
       `<img src="${escapeAttr(src)}" alt="" draggable="false" />`,
@@ -1447,7 +1434,7 @@ function renderPaneShell(pane) {
       )}"></button>
       ${badge ? badgeHtml(badge, 'pane-badge') : ''}
       <div class="pane-titles">
-        <input class="pane-title" value="${escapeAttr(title)}" placeholder="Nickname (source stays below)" title="${escapeAttr(
+        <input class="pane-title" value="${escapeAttr(title)}" placeholder="Pane name" title="${escapeAttr(
           nicknamed
             ? `Nickname “${title}” — source: ${identity || binding?.label || 'bound surface'}`
             : identity
@@ -1482,9 +1469,7 @@ function renderPaneShell(pane) {
         <button class="icon-btn" type="button" data-action="focus" title="${escapeAttr(
           !binding
             ? 'Nothing in this pane yet'
-            : binding.kind === 'group'
-              ? 'Show this group in Orca. Does not start anything new.'
-              : 'Show this in Orca if it is already open. Does not wake an asleep session.'
+            : 'Show in Orca'
         )}" ${live ? '' : 'disabled'}>↗</button>
         <button class="icon-btn" type="button" data-action="clear" title="Clear pane">×</button>
       </div>
@@ -1511,20 +1496,13 @@ function renderPaneShell(pane) {
                  <span class="prompt-glyph" aria-hidden="true">❯</span>
                  <input class="compose-input" placeholder="${escapeAttr(
                    binding.kind === 'group'
-                     ? 'message the group — Enter sends'
+                     ? 'Message the group'
                      : chat
-                       ? `message ${binding.kind === 'bot' ? binding.botAddress || 'the bot' : 'the agent'} — Enter sends`
-                       : 'prompt or /command — Enter sends into the live session'
+                       ? `Message ${binding.kind === 'bot' ? binding.botAddress || 'the bot' : 'the agent'}`
+                       : 'Prompt or /command'
                  )}" value="${escapeAttr(state.composeUnsent[pane.id] || '')}" />
                  <button type="button" class="btn send-btn" data-action="send">Send</button>
                </div>
-               <div class="harness-hint">${
-                 binding.kind === 'group'
-                   ? 'Posts go to the group room. ↗ opens it in Orca.'
-                   : chat
-                     ? 'This is the conversation itself; a chat has no terminal. Messages are sent as you. ↗ opens it in Orca.'
-                     : 'Typed prompts and slash commands go to the real session. Native handoff / copy-context: ↗ or right-click.'
-               }</div>
              </div>`
             : binding
               ? `<div class="empty">
@@ -1533,7 +1511,6 @@ function renderPaneShell(pane) {
                  </div>`
               : `<div class="empty">
                <strong>Drop a surface here</strong>
-               <span>Drag an agent, bot, group, or terminal from the rail. Use + to add panes.</span>
                <div class="empty-actions">
                  <button type="button" class="btn" data-action="create-terminal">New terminal…</button>
                  <button type="button" class="btn" data-action="create-agent">New agent…</button>
@@ -1558,9 +1535,8 @@ function renderStaleBody(pane, stale) {
       : binding?.botAddress
         ? 'Bot not in the roster'
         : 'Surface gone'
-  return `<div class="stale-body">
+  return `<div class="stale-body" title="${escapeAttr(stale.reason || '')}">
     <strong>${escapeHtml(headline)}</strong>
-    <p>${escapeHtml(stale.reason || 'Binding kept in this session for reconnect.')}</p>
     <div class="stale-actions">
       <button type="button" class="btn" data-action="clear">Clear pane</button>
       ${
@@ -1578,7 +1554,7 @@ function renderStaleBody(pane, stale) {
                   .join('')}
               </select>
             </label>`
-          : '<span class="hint">No obvious replacement on the fleet right now.</span>'
+          : ''
       }
     </div>
   </div>`
@@ -1660,7 +1636,7 @@ function wirePaneNode(node) {
     const surfaceId = event.target.value
     if (!surfaceId) return
     try {
-      const result = await request('deck.rebindPane', { paneId, surfaceId })
+      const result = await request('agentview.rebindPane', { paneId, surfaceId })
       applySessionResult(result)
       remountGridDom()
       await refreshScreens()
@@ -1774,7 +1750,7 @@ async function sendFromCompose(paneId, compose) {
   compose.value = ''
   rememberUnsent(paneId, '')
   try {
-    await request('deck.send', { ...screenTarget(binding), text, enter: true })
+    await request('agentview.send', { ...screenTarget(binding), text, enter: true })
     state.error = null
     // The worker pushes the new screen itself; this only asks sooner, without a remount.
     setTimeout(() => refreshScreens({ priority: [key] }), isChatBinding(binding) ? 1200 : 350)
@@ -1796,14 +1772,7 @@ function screenEntryForBinding(binding) {
   if (!key) return null
   if (state.screens[key]) return { key, entry: state.screens[key] }
   const target = screenTarget(binding)
-  const aliases = [
-    target.terminalId,
-    target.chatId ? `chat:${target.chatId}` : null,
-    target.sessionId ? `chat:${target.sessionId}` : null,
-    binding.kind === 'bot' && target.botAddress
-      ? `bot:${target.botOn || 'local'}:${target.botAddress}`
-      : null
-  ].filter(Boolean)
+  const aliases = surfaceAliases(target)
   for (const alias of aliases) {
     if (state.screens[alias]) return { key: alias, entry: state.screens[alias] }
   }
@@ -2023,10 +1992,9 @@ function extractReadable(value, depth = 0) {
 function surfaceNeedsYou(binding) {
   if (!binding) return false
   if (binding.terminalId) {
-    const byTerm = state.attention[`term:${binding.terminalId}`]
-    if (byTerm?.needsYou) return true
     for (const value of Object.values(state.attention)) {
-      if (value?.terminalId === binding.terminalId && value.needsYou) return true
+      if (value?.terminalId === binding.terminalId &&
+        surfaceHost(value) === surfaceHost(screenTarget(binding)) && value.needsYou) return true
     }
   }
   return binding.agentState === 'blocked' || binding.agentState === 'waiting'
@@ -2104,10 +2072,9 @@ function paneRunStatus(pane) {
 
 function attentionStateFor(binding) {
   if (!binding?.terminalId) return null
-  const byTerm = state.attention[`term:${binding.terminalId}`]
-  if (byTerm?.state) return byTerm.state
   for (const value of Object.values(state.attention)) {
-    if (value?.terminalId === binding.terminalId && value.state) return value.state
+    if (value?.terminalId === binding.terminalId &&
+      surfaceHost(value) === surfaceHost(screenTarget(binding)) && value.state) return value.state
   }
   return null
 }
@@ -2232,7 +2199,7 @@ async function applyGrid(cols, rows) {
   try {
     // Flush first so reshape uses the board you just bound — never a stale empty store.
     await flushPersist()
-    const result = await request('deck.applyGrid', { cols, rows })
+    const result = await request('agentview.applyGrid', { cols, rows })
     applySessionResult(result)
     state.dirty = false
     render(true)
@@ -2262,7 +2229,7 @@ async function flushPersist() {
   }
   const run = persistChain.then(async () => {
     try {
-      const result = await request('deck.setLayout', { layout: snapshot })
+      const result = await request('agentview.setLayout', { layout: snapshot })
       // Only apply server echo if we haven't edited again meanwhile.
       if (!state.dirty || layoutSignature(state.layout) === layoutSignature(snapshot)) {
         applySessionResult(result)
@@ -2318,7 +2285,7 @@ function onCatalogDragStart(event) {
   event.currentTarget.classList.add('dragging')
   event.dataTransfer.effectAllowed = 'copy'
   // dataTransfer is the source of truth — dragend can clear state.drag before drop.
-  event.dataTransfer.setData('text/deck-surface', id)
+  event.dataTransfer.setData('text/agentview-surface', id)
   event.dataTransfer.setData('text/plain', item.label || id)
 }
 
@@ -2326,7 +2293,7 @@ function onPaneReorderDragStart(event) {
   const paneId = event.currentTarget.getAttribute('data-pane-id')
   state.drag = { type: 'pane', paneId }
   event.dataTransfer.effectAllowed = 'move'
-  event.dataTransfer.setData('text/deck-pane', paneId)
+  event.dataTransfer.setData('text/agentview-pane', paneId)
   event.dataTransfer.setData('text/plain', paneId)
 }
 
@@ -2344,14 +2311,14 @@ function onPaneDragOver(event) {
   const types = [...(event.dataTransfer?.types || [])]
   const canDrop =
     Boolean(state.drag) ||
-    types.includes('text/deck-surface') ||
-    types.includes('text/deck-pane') ||
+    types.includes('text/agentview-surface') ||
+    types.includes('text/agentview-pane') ||
     types.includes('text/plain')
   if (!canDrop) return
   event.preventDefault()
   event.currentTarget.classList.add('drop-target')
   event.dataTransfer.dropEffect =
-    state.drag?.type === 'pane' || types.includes('text/deck-pane') ? 'move' : 'copy'
+    state.drag?.type === 'pane' || types.includes('text/agentview-pane') ? 'move' : 'copy'
 }
 
 function onPaneDragLeave(event) {
@@ -2367,7 +2334,7 @@ function onPaneDrop(event) {
   if (!targetId || !state.layout) return
 
   const surfaceId =
-    event.dataTransfer.getData('text/deck-surface') ||
+    event.dataTransfer.getData('text/agentview-surface') ||
     (state.drag?.type === 'catalog' ? state.drag.item?.id : '') ||
     ''
   if (surfaceId) {
@@ -2382,7 +2349,7 @@ function onPaneDrop(event) {
   }
 
   const sourceId =
-    event.dataTransfer.getData('text/deck-pane') ||
+    event.dataTransfer.getData('text/agentview-pane') ||
     (state.drag?.type === 'pane' ? state.drag.paneId : '') ||
     ''
   if (sourceId && sourceId !== targetId) shufflePanes(sourceId, targetId)
@@ -2393,7 +2360,7 @@ function onCatalogDoubleClick(event) {
   const id = event.currentTarget.getAttribute('data-id')
   const item = state.catalog.find((c) => c.id === id)
   if (!isBindableSurface(item)) {
-    if (item?.workspaceId) void request('deck.openWorkspace', { workspaceId: item.workspaceId })
+    if (item?.workspaceId) void request('agentview.openWorkspace', { workspaceId: item.workspaceId })
     return
   }
   const targetId =
@@ -2565,7 +2532,7 @@ async function onCtxMenuClick(event) {
   }
   if (action === 'copy-context' && pane?.binding) {
     try {
-      const { text } = await request('deck.copyContext', {
+      const { text } = await request('agentview.copyContext', {
         terminalId: pane.binding.terminalId,
         workspaceId: pane.binding.workspaceId,
         hostId: pane.binding.hostId,
@@ -2613,7 +2580,7 @@ async function onCtxMenuClick(event) {
   }
   if (action === 'remove') {
     try {
-      const { layout } = await request('deck.removePane', { id: paneId })
+      const { layout } = await request('agentview.removePane', { id: paneId })
       state.layout = layout
       state.selectedPaneIds.delete(paneId)
       render(true)
@@ -2629,8 +2596,8 @@ async function openInOrca(paneId, { openWorkspace = false, wake = false } = {}) 
   if (!pane?.binding) return
   try {
     // The arrow only reveals something already open. Wake is the action that
-    // reopens an asleep session, and it can cover OmniView.
-    const result = await request('deck.focus', {
+    // reopens an asleep session, and it can cover AgentView.
+    const result = await request('agentview.focus', {
       ...screenTarget(pane.binding),
       workspaceId: pane.binding.workspaceId,
       openWorkspace,
@@ -2726,7 +2693,7 @@ async function refreshFleet(manual) {
       el.status.textContent = 'Rescanning hosts, chats and bots…'
     }
     const before = layoutSignature(state.layout)
-    const result = await request('deck.refreshCatalog', { manual: Boolean(manual) }, 60000)
+    const result = await request('agentview.refreshCatalog', { manual: Boolean(manual) }, 60000)
     state.catalog = result.catalog || []
     state.meta = result.meta || state.meta
     state.lastFleetAt = result.at || Date.now()
@@ -2754,7 +2721,7 @@ async function refreshFleet(manual) {
 
 /**
  * Ask the worker for screens newer than the ones already shown. The answer is
- * immediate (cached text); slow reads arrive later as `deck.screens` pushes.
+ * immediate (cached text); slow reads arrive later as `agentview.screens` pushes.
  */
 let screensPending = null
 async function refreshScreens({ force = false, priority = [] } = {}) {
@@ -2818,7 +2785,7 @@ async function refreshScreens({ force = false, priority = [] } = {}) {
   screensInflight = true
   try {
     const result = await request(
-      'deck.readScreens',
+      'agentview.readScreens',
       { targets, known, priority: [...wanted], force },
       20000
     )
@@ -2859,35 +2826,19 @@ function updateStatus() {
     ? Math.max(0, Math.round((Date.now() - state.lastFleetAt) / 1000))
     : null
   const updated =
-    secs == null ? 'list not loaded yet' : secs <= 1 ? 'list updated just now' : `list updated ${secs}s ago`
-  const grid =
-    state.layout?.mode === 'flexible'
-      ? 'grid grows as you add panes'
-      : `${state.layout?.cols || 0}×${state.layout?.rows || 0} grid`
-  const refresh = state.liveFleet ? 'auto-refresh on' : 'auto-refresh off'
+    secs == null ? 'Not loaded' : secs <= 1 ? 'Updated just now' : `Updated ${secs}s ago`
   const parts = [
-    `${state.catalog.length} surfaces on the list`,
-    `${bound} of ${panes.length} panes filled`,
-    grid,
-    refresh,
-    updated
+    `${state.catalog.length} surfaces`,
+    `${bound}/${panes.length} panes`
   ]
   if (state.selectedPaneIds.size > 1) parts.push(`${state.selectedPaneIds.size} panes selected`)
   if (needs > 0) parts.push(`${needs} need you`)
-  if (state.meta?.cliOk === false) parts.push('orca command unavailable')
+  if (state.meta?.stale) parts.push('Stale list')
+  if (state.meta?.cliOk === false) parts.push('Connection unavailable')
   if (state.error) parts.push(state.error)
   el.status.textContent = parts.join(' · ')
-  const glossary = [
-    `${state.catalog.length} is every agent, bot, group, and terminal on the list. The rail breaks that into kinds.`,
-    `${bound} of ${panes.length} panes have something dropped on them.`,
-    grid,
-    state.liveFleet
-      ? 'Auto-refresh asks each computer again on a timer.'
-      : 'Auto-refresh is off. The list changes when you click Refresh fleet.',
-    updated
-  ]
   const warnings = (state.meta?.warnings || []).filter(Boolean)
-  el.status.title = [...glossary, ...warnings].join('\n')
+  el.status.title = [updated, state.error, ...warnings].filter(Boolean).join('\n')
   el.status.classList.toggle('warn', needs > 0 || Boolean(state.error) || state.meta?.cliOk === false)
 }
 
@@ -2901,23 +2852,7 @@ function syncBindingsFromCatalog() {
   const panes = state.layout.panes.map((pane) => {
     const binding = pane.binding
     if (!binding) return pane
-    const match = binding.groupId
-      ? state.catalog.find(
-          (c) => c.groupId === binding.groupId && (c.botOn || null) === (binding.botOn || null)
-        )
-      : binding.terminalId
-        ? state.catalog.find((c) => c.terminalId === binding.terminalId)
-        : binding.chatId
-          ? state.catalog.find((c) => c.chatId === binding.chatId)
-          : binding.botAddress
-            ? state.catalog.find(
-                (c) =>
-                  !c.terminalId &&
-                  !c.chatId &&
-                  c.botAddress === binding.botAddress &&
-                  (c.botOn || null) === (binding.botOn || null)
-              )
-            : null
+    const match = findSurface(binding, state.catalog)
     if (!match) return pane
     const matchedKind = match.kind === 'workspace' ? pane.binding.kind : match.kind
     const nextKind =

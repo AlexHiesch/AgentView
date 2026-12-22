@@ -105,7 +105,7 @@ test('catalog row keeps a paired server on the route that listed it', () => {
 })
 
 test('read-only group database round trip', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'agentdeck-groups-'))
+  const dir = mkdtempSync(join(tmpdir(), 'agentview-groups-'))
   const dbPath = join(dir, 'orchestration.db')
   const db = new DatabaseSync(dbPath)
   db.exec(`
@@ -217,12 +217,12 @@ test('reconcile keeps a fresh terminal and a group that is still in the roster',
 })
 
 test('paired servers are not every host id, and asleep sessions are not open windows', () => {
-  const routes = [{ key: 'runtime:agentbox', environment: 'agentbox', name: 'agentbox', label: 'agentbox' }]
+  const routes = [{ key: 'runtime:devbox', environment: 'devbox', name: 'devbox', label: 'devbox' }]
   assert.equal(pairedEnvironment(['local'], routes), null)
   assert.equal(pairedEnvironment(['ssh:box'], routes), null)
-  assert.equal(pairedEnvironment(['runtime:agentbox'], routes), 'agentbox')
+  assert.equal(pairedEnvironment(['runtime:devbox'], routes), 'devbox')
   assert.equal(pairedEnvironment(['some-machine-id'], routes), null)
-  assert.equal(pairedEnvironment(['agentbox'], []), 'agentbox')
+  assert.equal(pairedEnvironment(['devbox'], []), 'devbox')
 
   assert.deepEqual(interpretAgentShow({ places: [] }), {
     open: false,
